@@ -1,0 +1,11 @@
+id: yuzu
+name: Yuzu
+website: https://yuzu-emu.org
+profiles:
+  - id: yuzu-default
+    name: Yuzu Default
+    executable_pattern: "(?i)^yuzu\\.exe$"
+    startup_arguments: "-f -g \"{ImagePath}\""
+    platforms: [switch]
+    image_extensions: [xci, nsp]
+    profile_files: []

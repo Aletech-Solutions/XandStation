@@ -1,0 +1,69 @@
+- id: psx
+  name: PlayStation
+  igdb_id: 7
+  extensions: [bin, cue, iso, img, mdf, pbp, chd, ecm]
+
+- id: ps2
+  name: PlayStation 2
+  igdb_id: 8
+  extensions: [iso, bin, mdf, nrg, img, chd, gz]
+
+- id: ps3
+  name: PlayStation 3
+  igdb_id: 9
+  extensions: [iso, pkg, folder]
+
+- id: xbox_og
+  name: Xbox (Original)
+  igdb_id: 11
+  extensions: [iso, xbe]
+
+- id: xbox360
+  name: Xbox 360
+  igdb_id: 12
+  extensions: [iso, xex, cci, cxi, elf, zar]
+
+- id: n64
+  name: Nintendo 64
+  igdb_id: 4
+  extensions: [z64, n64, v64, rom]
+
+- id: gamecube
+  name: GameCube
+  igdb_id: 21
+  extensions: [iso, gcm, rvz, gcz, ciso, wbfs]
+
+- id: wii
+  name: Wii
+  igdb_id: 5
+  extensions: [iso, wbfs, gcz, rvz, ciso, dol]
+
+- id: nes
+  name: NES
+  igdb_id: 18
+  extensions: [nes, fds, unf, unif]
+
+- id: snes
+  name: SNES
+  igdb_id: 19
+  extensions: [sfc, smc, fig, bs, st]
+
+- id: gba
+  name: Game Boy Advance
+  igdb_id: 24
+  extensions: [gba, gbc, gb]
+
+- id: wiiu
+  name: Nintendo Wii U
+  igdb_id: 41
+  extensions: [wud, wux, rpx, wua]
+
+- id: switch
+  name: Nintendo Switch
+  igdb_id: 130
+  extensions: [xci, nsp, nca]
+
+- id: genesis
+  name: Sega Mega Drive / Genesis
+  igdb_id: 29
+  extensions: [md, gen, smd, bin, rom]

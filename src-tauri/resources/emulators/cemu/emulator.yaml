@@ -1,0 +1,11 @@
+id: cemu
+name: Cemu
+website: https://cemu.info
+profiles:
+  - id: cemu-default
+    name: Cemu — Fullscreen
+    executable_pattern: "(?i)^cemu.*\\.exe$"
+    startup_arguments: "-g \"{ImagePath}\" -f"
+    platforms: [wiiu]
+    image_extensions: [wud, wux, rpx, wua]
+    profile_files: []

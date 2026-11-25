@@ -1,0 +1,35 @@
+id: retroarch
+name: RetroArch
+website: https://www.retroarch.com
+profiles:
+  - id: retroarch-nes
+    name: RetroArch — NES (Mesen core)
+    executable_pattern: "^retroarch(\\.exe)?$"
+    startup_arguments: "--fullscreen -L cores/mesen_libretro.dll \"{ImagePath}\""
+    platforms: [nes]
+    image_extensions: [nes, fds, unf, unif]
+    profile_files: []
+
+  - id: retroarch-snes
+    name: RetroArch — SNES (bsnes-hd core)
+    executable_pattern: "^retroarch(\\.exe)?$"
+    startup_arguments: "--fullscreen -L cores/bsnes_hd_beta_libretro.dll \"{ImagePath}\""
+    platforms: [snes]
+    image_extensions: [sfc, smc, fig, bs, st]
+    profile_files: []
+
+  - id: retroarch-gba
+    name: RetroArch — GBA (mGBA core)
+    executable_pattern: "^retroarch(\\.exe)?$"
+    startup_arguments: "--fullscreen -L cores/mgba_libretro.dll \"{ImagePath}\""
+    platforms: [gba]
+    image_extensions: [gba, gbc, gb]
+    profile_files: []
+
+  - id: retroarch-genesis
+    name: RetroArch — Mega Drive (Genesis Plus GX)
+    executable_pattern: "^retroarch(\\.exe)?$"
+    startup_arguments: "--fullscreen -L cores/genesis_plus_gx_libretro.dll \"{ImagePath}\""
+    platforms: [genesis]
+    image_extensions: [md, gen, smd, bin, rom]
+    profile_files: []

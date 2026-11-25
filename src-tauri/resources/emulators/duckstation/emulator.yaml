@@ -1,0 +1,19 @@
+id: duckstation
+name: DuckStation
+website: https://www.duckstation.org
+profiles:
+  - id: duckstation-default
+    name: DuckStation (Fullscreen)
+    executable_pattern: "^(duckstation-qt|duckstation-nogui|duckstation)(\\.exe)?$"
+    startup_arguments: "-batch -fullscreen \"{ImagePath}\""
+    platforms: [psx]
+    image_extensions: [bin, cue, iso, img, mdf, pbp, chd, ecm]
+    profile_files: []
+
+  - id: duckstation-windowed
+    name: DuckStation (Windowed)
+    executable_pattern: "^(duckstation-qt|duckstation-nogui|duckstation)(\\.exe)?$"
+    startup_arguments: "-batch \"{ImagePath}\""
+    platforms: [psx]
+    image_extensions: [bin, cue, iso, img, mdf, pbp, chd, ecm]
+    profile_files: []

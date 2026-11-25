@@ -1,0 +1,11 @@
+id: xemu
+name: xemu
+website: https://xemu.app
+profiles:
+  - id: xemu-default
+    name: xemu (Fullscreen)
+    executable_pattern: "^xemu(\\.exe)?$"
+    startup_arguments: "-full-screen -dvd_path \"{ImagePath}\""
+    platforms: [xbox_og]
+    image_extensions: [iso, xbe]
+    profile_files: []

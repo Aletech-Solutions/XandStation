@@ -1,0 +1,19 @@
+id: xenia
+name: Xenia
+website: https://xenia.jp
+profiles:
+  - id: xenia-default
+    name: Xenia Default
+    executable_pattern: "^xenia\\.exe$"
+    startup_arguments: "\"{ImagePath}\" --fullscreen=true"
+    platforms: [xbox360]
+    image_extensions: [iso, xex, cci, cxi, elf, zar]
+    profile_files: []
+
+  - id: xenia-canary
+    name: Xenia Canary
+    executable_pattern: "^xenia_canary\\.exe$"
+    startup_arguments: "\"{ImagePath}\" --fullscreen=true"
+    platforms: [xbox360]
+    image_extensions: [iso, xex, cci, cxi, elf, zar]
+    profile_files: []

@@ -1,0 +1,19 @@
+id: ryujinx
+name: Ryujinx
+website: https://ryujinx.org
+profiles:
+  - id: ryujinx-default
+    name: Ryujinx Default
+    executable_pattern: "(?i)^ryujinx\\.exe$"
+    startup_arguments: "--fullscreen \"{ImagePath}\""
+    platforms: [switch]
+    image_extensions: [xci, nsp]
+    profile_files: []
+
+  - id: ryujinx-avalonia
+    name: Ryujinx Avalonia
+    executable_pattern: "(?i)^ryujinx\\.ava\\.exe$"
+    startup_arguments: "--fullscreen \"{ImagePath}\""
+    platforms: [switch]
+    image_extensions: [xci, nsp]
+    profile_files: []

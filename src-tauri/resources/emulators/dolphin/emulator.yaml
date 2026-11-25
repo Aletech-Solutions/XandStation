@@ -1,0 +1,19 @@
+id: dolphin
+name: Dolphin
+website: https://dolphin-emu.org
+profiles:
+  - id: dolphin-gamecube
+    name: Dolphin — GameCube (Fullscreen)
+    executable_pattern: "^(dolphin-emu|dolphin)(\\.exe)?$"
+    startup_arguments: "-b -e \"{ImagePath}\""
+    platforms: [gamecube]
+    image_extensions: [iso, gcm, rvz, gcz, ciso]
+    profile_files: []
+
+  - id: dolphin-wii
+    name: Dolphin — Wii (Fullscreen)
+    executable_pattern: "^(dolphin-emu|dolphin)(\\.exe)?$"
+    startup_arguments: "-b -e \"{ImagePath}\""
+    platforms: [wii]
+    image_extensions: [iso, wbfs, gcz, rvz, ciso, dol]
+    profile_files: []

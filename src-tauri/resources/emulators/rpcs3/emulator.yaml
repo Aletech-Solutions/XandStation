@@ -1,0 +1,19 @@
+id: rpcs3
+name: RPCS3
+website: https://rpcs3.net
+profiles:
+  - id: rpcs3-default
+    name: RPCS3
+    executable_pattern: "(?i)^rpcs3(\\.exe)?$"
+    startup_arguments: "--no-gui --fullscreen \"{ImagePath}\""
+    platforms: [ps3]
+    image_extensions: [iso, pkg]
+    profile_files: []
+
+  - id: rpcs3-qt6
+    name: RPCS3 (Qt6)
+    executable_pattern: "(?i)^rpcs3(\\.exe)?$"
+    startup_arguments: "--no-gui --fullscreen \"{ImagePath}\""
+    platforms: [ps3]
+    image_extensions: [iso, pkg]
+    profile_files: [share/qt6/plugins/platforms/qwindows.dll]

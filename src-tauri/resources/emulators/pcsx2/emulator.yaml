@@ -1,0 +1,19 @@
+id: pcsx2
+name: PCSX2
+website: https://pcsx2.net
+profiles:
+  - id: pcsx2-qt
+    name: PCSX2 Qt (Fullscreen)
+    executable_pattern: "^pcsx2(-qt)?(\\.exe)?$"
+    startup_arguments: "-batch -fullscreen \"{ImagePath}\""
+    platforms: [ps2]
+    image_extensions: [iso, bin, chd, gz, mdf]
+    profile_files: []
+
+  - id: pcsx2-qt-windowed
+    name: PCSX2 Qt (Windowed)
+    executable_pattern: "^pcsx2(-qt)?(\\.exe)?$"
+    startup_arguments: "-batch \"{ImagePath}\""
+    platforms: [ps2]
+    image_extensions: [iso, bin, chd, gz, mdf]
+    profile_files: []

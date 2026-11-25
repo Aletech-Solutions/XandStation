@@ -1,0 +1,11 @@
+id: project64
+name: Project64
+website: https://www.pj64-emu.com
+profiles:
+  - id: project64-default
+    name: Project64 Default
+    executable_pattern: "^project64(\\.exe)?$"
+    startup_arguments: "\"{ImagePath}\""
+    platforms: [n64]
+    image_extensions: [z64, n64, v64, rom]
+    profile_files: []
