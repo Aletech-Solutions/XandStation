@@ -1,17 +1,27 @@
-//! Input translation proxy: physical non-XInput gamepad → virtual Xbox 360
-//! controller via the ViGEmBus driver.
+//! Input translation proxy: physical gamepad → virtual controller via the
+//! ViGEmBus driver.
 //!
-//! On Windows: `start_proxy` spawns a dedicated OS thread that polls all
-//! connected non-Xbox gamepads via `gilrs` and forwards button + axis state
-//! to a virtual Xbox 360 device created through `vigem-client`. `stop_proxy`
-//! signals the thread to shut down and tears down the virtual device.
+//! Two directions:
+//! - **PlayStation / generic → virtual Xbox 360** (XInput). For XInput-only
+//!   games (GTA IV, most 2007+ PC ports).
+//! - **Xbox → virtual DualShock 4** (DirectInput/HID). For older
+//!   DirectInput-only games, where an Xbox pad shows up with both triggers
+//!   on one shared axis.
 //!
-//! On every other platform: all functions are no-ops (the proxy is Windows-
-//! only in v1; Linux can grow a parallel `uinput` implementation later).
+//! What makes it reliable for older games:
+//! - The virtual pad is plugged in and confirmed *before* `start_proxy`
+//!   returns, so a game that enumerates controllers once at startup (GTA IV
+//!   / GFWL titles) always finds it.
+//! - The virtual pad stays plugged in when the physical pad drops (Bluetooth
+//!   sleep, cable wiggle). The proxy sends a neutral state and re-binds the
+//!   pad when it comes back, so the game never loses "player 1".
+//! - A radial deadzone stops worn sticks from drifting the camera.
+//!
+//! On non-Windows platforms the public API is a no-op.
 //!
 //! **Best-effort semantics**: proxy failures never block game launches.
-//! If ViGEmBus isn't installed, no gamepads are present, or the user already
-//! has DS4Windows running, `start_proxy` logs a reason and returns `Ok(())`.
+
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use std::collections::HashMap;
 use std::sync::{
@@ -21,6 +31,8 @@ use std::sync::{
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+
+use crate::services::input_plan::SourceFamily;
 
 // ---------------------------------------------------------------------------
 // Shared types (all platforms)
@@ -33,11 +45,10 @@ pub struct PhysicalController {
     pub name: String,
     pub kind: ControllerKind,
     /// True when this pad already speaks XInput natively (Xbox family).
-    /// A `false` pad will be translated into a virtual Xbox 360 device.
     pub native_xinput: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControllerKind {
     Xbox,
@@ -47,6 +58,257 @@ pub enum ControllerKind {
     Generic,
 }
 
+/// Which virtual device the proxy creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualTarget {
+    Xbox360,
+    DualShock4,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyOptions {
+    pub target: VirtualTarget,
+    pub source: SourceFamily,
+    /// Radial stick deadzone, 0.0 – 0.5.
+    pub deadzone: f32,
+}
+
+/// What `start_proxy` reports back to the launcher.
+#[derive(Debug, Clone)]
+pub struct ProxyStartReport {
+    /// The virtual pad is plugged in and ready.
+    pub ready: bool,
+    /// Physical pad bound at start, if any.
+    pub source_name: Option<String>,
+    /// Human-readable reason when `ready` is false.
+    pub error: Option<String>,
+}
+
+// Microsoft Corporation vendor ID — Xbox controllers, wired and BT.
+const MICROSOFT_VID: u16 = 0x045E;
+const SONY_VID: u16 = 0x054C; // DS4 / DS5
+const NINTENDO_VID: u16 = 0x057E; // Switch Pro
+
+/// Detect the controller family from the gamepad name and vendor ID.
+pub fn detect_kind(name: &str, vid: Option<u16>) -> ControllerKind {
+    let n = name.to_lowercase();
+    match vid {
+        Some(MICROSOFT_VID) => ControllerKind::Xbox,
+        Some(SONY_VID) => {
+            if n.contains("dualsense") || n.contains("ps5") {
+                ControllerKind::Ds5
+            } else {
+                ControllerKind::Ds4
+            }
+        }
+        Some(NINTENDO_VID) => ControllerKind::Switch,
+        _ => {
+            if n.contains("xbox") || n.contains("xinput") {
+                ControllerKind::Xbox
+            } else if n.contains("dualsense") {
+                ControllerKind::Ds5
+            } else if n.contains("dualshock") || n.contains("wireless controller") {
+                ControllerKind::Ds4
+            } else {
+                ControllerKind::Generic
+            }
+        }
+    }
+}
+
+/// Selection rank of a pad for a source family: `None` = never pick it,
+/// lower = better.
+pub fn source_rank(source: SourceFamily, kind: ControllerKind) -> Option<u8> {
+    match (source, kind) {
+        (SourceFamily::Xbox, ControllerKind::Xbox) => Some(0),
+        (SourceFamily::Xbox, _) => None,
+        (SourceFamily::NonXbox, ControllerKind::Xbox) => None,
+        (SourceFamily::NonXbox, ControllerKind::Ds4 | ControllerKind::Ds5) => Some(0),
+        (SourceFamily::NonXbox, ControllerKind::Switch) => Some(1),
+        (SourceFamily::NonXbox, ControllerKind::Generic) => Some(2),
+    }
+}
+
+/// Map a stick vector through a radial deadzone, rescaling the remainder so
+/// the output still reaches full deflection. Inputs/outputs are −1.0 … 1.0.
+pub fn radial_deadzone(x: f32, y: f32, dz: f32) -> (f32, f32) {
+    let dz = dz.clamp(0.0, 0.5);
+    let mag = (x * x + y * y).sqrt();
+    if mag <= dz || mag == 0.0 {
+        return (0.0, 0.0);
+    }
+    // No magnitude cap: square-ish corners (DS4) keep full diagonal speed.
+    let scaled = (mag - dz) / (1.0 - dz);
+    let k = scaled / mag;
+    ((x * k).clamp(-1.0, 1.0), (y * k).clamp(-1.0, 1.0))
+}
+
+// ---------------------------------------------------------------------------
+// Controller state + report builders (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+// XUSB button bitmasks (Xbox 360 protocol).
+pub const BTN_UP: u16 = 0x0001;
+pub const BTN_DOWN: u16 = 0x0002;
+pub const BTN_LEFT: u16 = 0x0004;
+pub const BTN_RIGHT: u16 = 0x0008;
+pub const BTN_START: u16 = 0x0010;
+pub const BTN_BACK: u16 = 0x0020;
+pub const BTN_LEFT_THUMB: u16 = 0x0040;
+pub const BTN_RIGHT_THUMB: u16 = 0x0080;
+pub const BTN_LEFT_SHOULDER: u16 = 0x0100;
+pub const BTN_RIGHT_SHOULDER: u16 = 0x0200;
+pub const BTN_GUIDE: u16 = 0x0400;
+pub const BTN_A: u16 = 0x1000;
+pub const BTN_B: u16 = 0x2000;
+pub const BTN_X: u16 = 0x4000;
+pub const BTN_Y: u16 = 0x8000;
+
+/// Pad state in a neutral format (XUSB button bits + float axes, +Y = up).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PadState {
+    pub buttons: u16,
+    /// 0.0 – 1.0
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub lx: f32,
+    pub ly: f32,
+    pub rx: f32,
+    pub ry: f32,
+}
+
+/// Fields of an XInput report (mirrors `vigem_client::XGamepad`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XReport {
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+/// Fields of a DS4 HID report (mirrors `vigem_client::DS4Report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ds4Report {
+    pub thumb_lx: u8,
+    pub thumb_ly: u8,
+    pub thumb_rx: u8,
+    pub thumb_ry: u8,
+    pub buttons: u16,
+    pub special: u8,
+    pub trigger_l: u8,
+    pub trigger_r: u8,
+}
+
+fn to_i16(v: f32) -> i16 {
+    (v * 32767.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+fn to_u8_trigger(v: f32) -> u8 {
+    (v * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// −1 … 1 → 0 … 255 with 128 at rest. `invert` flips the axis (DS4 Y grows downward).
+fn to_ds4_axis(v: f32, invert: bool) -> u8 {
+    let v = if invert { -v } else { v };
+    (((v + 1.0) / 2.0) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+impl PadState {
+    fn sticks(&self, dz: f32) -> (f32, f32, f32, f32) {
+        let (lx, ly) = radial_deadzone(self.lx, self.ly, dz);
+        let (rx, ry) = radial_deadzone(self.rx, self.ry, dz);
+        (lx, ly, rx, ry)
+    }
+
+    pub fn to_xreport(&self, dz: f32) -> XReport {
+        let (lx, ly, rx, ry) = self.sticks(dz);
+        XReport {
+            buttons: self.buttons,
+            left_trigger: to_u8_trigger(self.left_trigger),
+            right_trigger: to_u8_trigger(self.right_trigger),
+            thumb_lx: to_i16(lx),
+            thumb_ly: to_i16(ly),
+            thumb_rx: to_i16(rx),
+            thumb_ry: to_i16(ry),
+        }
+    }
+
+    pub fn to_ds4report(&self, dz: f32) -> Ds4Report {
+        // DS4 button bits (ViGEm DS4_BUTTONS). Low nibble = D-pad hat.
+        const SQUARE: u16 = 1 << 4;
+        const CROSS: u16 = 1 << 5;
+        const CIRCLE: u16 = 1 << 6;
+        const TRIANGLE: u16 = 1 << 7;
+        const L1: u16 = 1 << 8;
+        const R1: u16 = 1 << 9;
+        const L2: u16 = 1 << 10;
+        const R2: u16 = 1 << 11;
+        const SHARE: u16 = 1 << 12;
+        const OPTIONS: u16 = 1 << 13;
+        const L3: u16 = 1 << 14;
+        const R3: u16 = 1 << 15;
+
+        let b = self.buttons;
+        let has = |m: u16| b & m != 0;
+
+        let (up, down, left, right) = (has(BTN_UP), has(BTN_DOWN), has(BTN_LEFT), has(BTN_RIGHT));
+        // Hat: 0=N 1=NE 2=E 3=SE 4=S 5=SW 6=W 7=NW 8=none
+        let hat: u16 = match (up && !down, down && !up, left && !right, right && !left) {
+            (true, false, false, true) => 1,
+            (false, true, false, true) => 3,
+            (false, true, true, false) => 5,
+            (true, false, true, false) => 7,
+            (true, false, _, _) => 0,
+            (_, _, false, true) => 2,
+            (false, true, _, _) => 4,
+            (_, _, true, false) => 6,
+            _ => 8,
+        };
+
+        let mut out = hat;
+        let pairs = [
+            (BTN_A, CROSS),
+            (BTN_B, CIRCLE),
+            (BTN_X, SQUARE),
+            (BTN_Y, TRIANGLE),
+            (BTN_LEFT_SHOULDER, L1),
+            (BTN_RIGHT_SHOULDER, R1),
+            (BTN_BACK, SHARE),
+            (BTN_START, OPTIONS),
+            (BTN_LEFT_THUMB, L3),
+            (BTN_RIGHT_THUMB, R3),
+        ];
+        for (x, d) in pairs {
+            if has(x) {
+                out |= d;
+            }
+        }
+        let tl = to_u8_trigger(self.left_trigger);
+        let tr = to_u8_trigger(self.right_trigger);
+        if tl > 30 {
+            out |= L2;
+        }
+        if tr > 30 {
+            out |= R2;
+        }
+
+        let (lx, ly, rx, ry) = self.sticks(dz);
+        Ds4Report {
+            thumb_lx: to_ds4_axis(lx, false),
+            thumb_ly: to_ds4_axis(ly, true),
+            thumb_rx: to_ds4_axis(rx, false),
+            thumb_ry: to_ds4_axis(ry, true),
+            buttons: out,
+            special: if has(BTN_GUIDE) { 1 } else { 0 },
+            trigger_l: tl,
+            trigger_r: tr,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows private implementation
 // ---------------------------------------------------------------------------
@@ -54,44 +316,12 @@ pub enum ControllerKind {
 #[cfg(windows)]
 mod win_impl {
     use super::*;
-    use gilrs::{Axis, Button, EventType, Gilrs};
-    use vigem_client::{Client, TargetId, Xbox360Wired, XButtons, XGamepad};
+    use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
+    use vigem_client::{
+        Client, DS4Report, DualShock4Wired, TargetId, Xbox360Wired, XButtons, XGamepad,
+    };
 
-    // Microsoft Corporation vendor ID — Xbox controllers, both wired and BT.
-    const MICROSOFT_VID: u16 = 0x045E;
-    const SONY_VID: u16 = 0x054C;     // DS4 / DS5
-    const NINTENDO_VID: u16 = 0x057E; // Switch Pro
-
-    // Detect the controller family from the gamepad name and vendor ID.
-    pub(super) fn detect_kind(name: &str, vid: Option<u16>) -> ControllerKind {
-        match vid {
-            Some(MICROSOFT_VID) => ControllerKind::Xbox,
-            Some(SONY_VID) => {
-                let n = name.to_lowercase();
-                if n.contains("dualsense") || n.contains("ps5") {
-                    ControllerKind::Ds5
-                } else {
-                    ControllerKind::Ds4
-                }
-            }
-            Some(NINTENDO_VID) => ControllerKind::Switch,
-            _ => {
-                let n = name.to_lowercase();
-                if n.contains("xbox") || n.contains("xinput") {
-                    ControllerKind::Xbox
-                } else {
-                    ControllerKind::Generic
-                }
-            }
-        }
-    }
-
-    pub(super) fn is_xbox(kind: &ControllerKind) -> bool {
-        matches!(kind, ControllerKind::Xbox)
-    }
-
-    /// Snapshot the list of currently connected gamepads.  Runs in a blocking
-    /// thread because `Gilrs` is `!Send` and its constructor may block briefly.
+    /// Snapshot the list of currently connected gamepads.
     pub(super) async fn do_enumerate() -> Vec<PhysicalController> {
         tokio::task::spawn_blocking(|| {
             let mut gilrs = match Gilrs::new() {
@@ -101,19 +331,16 @@ mod win_impl {
                     return vec![];
                 }
             };
-            // Drain queued events so the connected-gamepad list is current.
             while gilrs.next_event().is_some() {}
 
             gilrs
                 .gamepads()
                 .map(|(id, gp)| {
-                    let vid = gp.vendor_id();
-                    let kind = detect_kind(gp.name(), vid);
-                    let native = is_xbox(&kind);
+                    let kind = detect_kind(gp.name(), gp.vendor_id());
                     PhysicalController {
                         id: format!("{id:?}"),
                         name: gp.name().to_string(),
-                        native_xinput: native,
+                        native_xinput: kind == ControllerKind::Xbox,
                         kind,
                     }
                 })
@@ -123,77 +350,20 @@ mod win_impl {
         .unwrap_or_default()
     }
 
-    // -----------------------------------------------------------------------
-    // gilrs → XGamepad translation helpers
-    // -----------------------------------------------------------------------
-
-    // XUSB button bitmasks (from Xbox 360 controller protocol spec).
-    const BTN_UP: u16 = 0x0001;
-    const BTN_DOWN: u16 = 0x0002;
-    const BTN_LEFT: u16 = 0x0004;
-    const BTN_RIGHT: u16 = 0x0008;
-    const BTN_START: u16 = 0x0010;
-    const BTN_BACK: u16 = 0x0020;
-    const BTN_LEFT_THUMB: u16 = 0x0040;
-    const BTN_RIGHT_THUMB: u16 = 0x0080;
-    const BTN_LEFT_SHOULDER: u16 = 0x0100;
-    const BTN_RIGHT_SHOULDER: u16 = 0x0200;
-    const BTN_GUIDE: u16 = 0x0400;
-    const BTN_A: u16 = 0x1000;
-    const BTN_B: u16 = 0x2000;
-    const BTN_X: u16 = 0x4000;
-    const BTN_Y: u16 = 0x8000;
-
-    /// Mutable proxy state — we track buttons as a plain u16 bitmask so we
-    /// can use |= and &= without needing XButtons to implement those traits.
-    struct ProxyState {
-        buttons: u16,
-        left_trigger: u8,
-        right_trigger: u8,
-        thumb_lx: i16,
-        thumb_ly: i16,
-        thumb_rx: i16,
-        thumb_ry: i16,
+    /// Best connected pad for `source`, by rank then by gilrs order.
+    pub(super) fn pick_pad(gilrs: &Gilrs, source: SourceFamily) -> Option<(GamepadId, String)> {
+        gilrs
+            .gamepads()
+            .filter(|(_, gp)| gp.is_connected())
+            .filter_map(|(id, gp)| {
+                let kind = detect_kind(gp.name(), gp.vendor_id());
+                source_rank(source, kind).map(|r| (r, id, gp.name().to_string()))
+            })
+            .min_by_key(|(r, _, _)| *r)
+            .map(|(_, id, name)| (id, name))
     }
 
-    impl ProxyState {
-        fn zero() -> Self {
-            Self {
-                buttons: 0,
-                left_trigger: 0,
-                right_trigger: 0,
-                thumb_lx: 0,
-                thumb_ly: 0,
-                thumb_rx: 0,
-                thumb_ry: 0,
-            }
-        }
-
-        fn to_xgamepad(&self) -> XGamepad {
-            XGamepad {
-                buttons: XButtons { raw: self.buttons },
-                left_trigger: self.left_trigger,
-                right_trigger: self.right_trigger,
-                thumb_lx: self.thumb_lx,
-                thumb_ly: self.thumb_ly,
-                thumb_rx: self.thumb_rx,
-                thumb_ry: self.thumb_ry,
-            }
-        }
-    }
-
-    fn axis_to_i16(v: f32) -> i16 {
-        // gilrs: −1.0 … 1.0; XInput thumb: −32768 … 32767
-        (v * 32767.0).clamp(-32768.0, 32767.0) as i16
-    }
-
-    fn trigger_axis_to_u8(v: f32) -> u8 {
-        // gilrs trigger axes (LeftZ/RightZ): −1.0 (idle) … 1.0 (full press)
-        (((v + 1.0) / 2.0) * 255.0).clamp(0.0, 255.0) as u8
-    }
-
-    /// Map a gilrs button event onto the mutable `ProxyState`.
-    fn apply_button(state: &mut ProxyState, btn: Button, pressed: bool, value: f32) {
+    fn apply_button(state: &mut PadState, btn: Button, pressed: bool, value: f32) {
         let flag: Option<u16> = match btn {
             Button::South => Some(BTN_A),
             Button::East => Some(BTN_B),
@@ -211,11 +381,11 @@ mod win_impl {
             Button::DPadLeft => Some(BTN_LEFT),
             Button::DPadRight => Some(BTN_RIGHT),
             Button::LeftTrigger2 => {
-                state.left_trigger = (value * 255.0).clamp(0.0, 255.0) as u8;
+                state.left_trigger = value.clamp(0.0, 1.0);
                 return;
             }
             Button::RightTrigger2 => {
-                state.right_trigger = (value * 255.0).clamp(0.0, 255.0) as u8;
+                state.right_trigger = value.clamp(0.0, 1.0);
                 return;
             }
             _ => None,
@@ -229,15 +399,15 @@ mod win_impl {
         }
     }
 
-    /// Apply a gilrs axis change to the mutable `ProxyState`.
-    fn apply_axis(state: &mut ProxyState, axis: Axis, value: f32) {
+    fn apply_axis(state: &mut PadState, axis: Axis, value: f32) {
         match axis {
-            Axis::LeftStickX => state.thumb_lx = axis_to_i16(value),
-            Axis::LeftStickY => state.thumb_ly = axis_to_i16(value),
-            Axis::RightStickX => state.thumb_rx = axis_to_i16(value),
-            Axis::RightStickY => state.thumb_ry = axis_to_i16(value),
-            Axis::LeftZ => state.left_trigger = trigger_axis_to_u8(value),
-            Axis::RightZ => state.right_trigger = trigger_axis_to_u8(value),
+            Axis::LeftStickX => state.lx = value,
+            Axis::LeftStickY => state.ly = value,
+            Axis::RightStickX => state.rx = value,
+            Axis::RightStickY => state.ry = value,
+            // gilrs trigger axes: −1.0 (idle) … 1.0 (full)
+            Axis::LeftZ => state.left_trigger = ((value + 1.0) / 2.0).clamp(0.0, 1.0),
+            Axis::RightZ => state.right_trigger = ((value + 1.0) / 2.0).clamp(0.0, 1.0),
             Axis::DPadX => {
                 state.buttons &= !(BTN_LEFT | BTN_RIGHT);
                 if value < -0.5 {
@@ -258,110 +428,158 @@ mod win_impl {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Proxy thread
-    // -----------------------------------------------------------------------
+    enum Target {
+        X360(Xbox360Wired<Client>),
+        Ds4(DualShock4Wired<Client>),
+    }
 
-    pub(super) fn run_proxy_thread(stop: Arc<AtomicBool>, game_id: String) {
-        // --- Create gilrs ---
+    impl Target {
+        fn create(kind: VirtualTarget) -> Result<Self, String> {
+            let client = Client::connect().map_err(|e| {
+                format!("ViGEmBus isn't reachable ({e:?}). Install it in Settings → Controllers.")
+            })?;
+            let mut t = match kind {
+                VirtualTarget::Xbox360 => {
+                    Target::X360(Xbox360Wired::new(client, TargetId::XBOX360_WIRED))
+                }
+                VirtualTarget::DualShock4 => {
+                    Target::Ds4(DualShock4Wired::new(client, TargetId::DUALSHOCK4_WIRED))
+                }
+            };
+            let r = match &mut t {
+                Target::X360(x) => x.plugin().and_then(|_| x.wait_ready()),
+                Target::Ds4(d) => d.plugin().and_then(|_| d.wait_ready()),
+            };
+            r.map_err(|e| format!("Couldn't plug in the virtual controller: {e:?}"))?;
+            Ok(t)
+        }
+
+        fn push(&mut self, state: &PadState, dz: f32) -> Result<(), vigem_client::Error> {
+            match self {
+                Target::X360(x) => {
+                    let r = state.to_xreport(dz);
+                    x.update(&XGamepad {
+                        buttons: XButtons { raw: r.buttons },
+                        left_trigger: r.left_trigger,
+                        right_trigger: r.right_trigger,
+                        thumb_lx: r.thumb_lx,
+                        thumb_ly: r.thumb_ly,
+                        thumb_rx: r.thumb_rx,
+                        thumb_ry: r.thumb_ry,
+                    })
+                }
+                Target::Ds4(d) => {
+                    let r = state.to_ds4report(dz);
+                    d.update(&DS4Report {
+                        thumb_lx: r.thumb_lx,
+                        thumb_ly: r.thumb_ly,
+                        thumb_rx: r.thumb_rx,
+                        thumb_ry: r.thumb_ry,
+                        buttons: r.buttons,
+                        special: r.special,
+                        trigger_l: r.trigger_l,
+                        trigger_r: r.trigger_r,
+                    })
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_proxy_thread(
+        stop: Arc<AtomicBool>,
+        game_id: String,
+        opts: ProxyOptions,
+        ready: std::sync::mpsc::Sender<ProxyStartReport>,
+    ) {
+        let tag = format!("proxy({game_id})");
+        let fail = |msg: String| {
+            eprintln!("[xandstation] {tag}: {msg}");
+            let _ = ready.send(ProxyStartReport { ready: false, source_name: None, error: Some(msg) });
+        };
+
         let mut gilrs = match Gilrs::new() {
             Ok(g) => g,
-            Err(e) => {
-                eprintln!("[xandstation] proxy({game_id}): gilrs init failed: {e:?}");
-                return;
-            }
+            Err(e) => return fail(format!("gamepad input init failed: {e:?}")),
         };
-
-        // Drain initial events so the gamepad list is current.
         while gilrs.next_event().is_some() {}
 
-        // Pick the first non-Xbox connected gamepad.
-        let pad_id = gilrs
-            .gamepads()
-            .find(|(_, gp)| !is_xbox(&detect_kind(gp.name(), gp.vendor_id())))
-            .map(|(id, _)| id);
-
-        let pad_id = match pad_id {
-            Some(id) => id,
-            None => {
-                eprintln!(
-                    "[xandstation] proxy({game_id}): no non-XInput gamepad found, proxy skipped"
-                );
-                return;
-            }
+        let mut target = match Target::create(opts.target) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
         };
 
+        let mut state = PadState::default();
+        let _ = target.push(&state, opts.deadzone);
+
+        let mut bound = pick_pad(&gilrs, opts.source);
         eprintln!(
-            "[xandstation] proxy({game_id}): translating gamepad {pad_id:?} → virtual Xbox 360"
+            "[xandstation] {tag}: virtual {:?} ready; source = {:?}",
+            opts.target,
+            bound.as_ref().map(|(_, n)| n.as_str())
         );
+        let _ = ready.send(ProxyStartReport {
+            ready: true,
+            source_name: bound.as_ref().map(|(_, n)| n.clone()),
+            error: None,
+        });
 
-        // --- Connect to ViGEmBus and create a virtual Xbox 360 pad ---
-        let client = match Client::connect() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[xandstation] proxy({game_id}): ViGEmBus connect failed: {e:?}");
-                return;
-            }
-        };
-
-        let mut target = Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
-        if let Err(e) = target.plugin() {
-            eprintln!("[xandstation] proxy({game_id}): virtual pad plugin failed: {e:?}");
-            return;
-        }
-        if let Err(e) = target.wait_ready() {
-            eprintln!("[xandstation] proxy({game_id}): wait_ready failed: {e:?}");
-            return;
-        }
-
-        eprintln!("[xandstation] proxy({game_id}): virtual Xbox 360 pad ready");
-
-        // --- Event loop ---
-        let mut state = ProxyState::zero();
-
+        let mut ticks: u32 = 0;
+        let mut last_pushed = state;
         loop {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
 
-            // Drain all pending events for our target pad.
-            let mut disconnected = false;
             while let Some(ev) = gilrs.next_event() {
-                if ev.id != pad_id {
-                    continue;
-                }
-                match ev.event {
-                    EventType::Disconnected => {
-                        disconnected = true;
+                let bound_id = bound.as_ref().map(|(id, _)| *id);
+                match bound_id {
+                    Some(id) if ev.id == id => match ev.event {
+                        EventType::Disconnected => {
+                            eprintln!("[xandstation] {tag}: physical pad disconnected — holding virtual pad, waiting for reconnect");
+                            state = PadState::default();
+                            bound = None;
+                        }
+                        EventType::ButtonPressed(b, _) => apply_button(&mut state, b, true, 1.0),
+                        EventType::ButtonReleased(b, _) => apply_button(&mut state, b, false, 0.0),
+                        EventType::ButtonChanged(b, v, _) => apply_button(&mut state, b, v > 0.1, v),
+                        EventType::AxisChanged(a, v, _) => apply_axis(&mut state, a, v),
+                        _ => {}
+                    },
+                    None if matches!(ev.event, EventType::Connected) => {
+                        bound = pick_pad(&gilrs, opts.source);
+                        if let Some((_, n)) = &bound {
+                            eprintln!("[xandstation] {tag}: bound pad '{n}'");
+                            state = PadState::default();
+                        }
                     }
-                    EventType::ButtonPressed(btn, _) => apply_button(&mut state, btn, true, 1.0),
-                    EventType::ButtonReleased(btn, _) => apply_button(&mut state, btn, false, 0.0),
-                    EventType::ButtonChanged(btn, val, _) => {
-                        apply_button(&mut state, btn, val > 0.1, val)
-                    }
-                    EventType::AxisChanged(axis, val, _) => apply_axis(&mut state, axis, val),
                     _ => {}
                 }
             }
 
-            if disconnected {
-                eprintln!("[xandstation] proxy({game_id}): physical pad disconnected, stopping");
-                break;
+            // Belt and braces: re-scan every ~1 s while unbound in case a
+            // Connected event was missed.
+            ticks = ticks.wrapping_add(1);
+            if bound.is_none() && ticks % 250 == 0 {
+                bound = pick_pad(&gilrs, opts.source);
+                if let Some((_, n)) = &bound {
+                    eprintln!("[xandstation] {tag}: bound pad '{n}'");
+                }
             }
 
-            // Convert our internal u16-based state to an XGamepad and push it.
-            let gamepad = state.to_xgamepad();
-            if let Err(e) = target.update(&gamepad) {
-                eprintln!("[xandstation] proxy({game_id}): update failed: {e:?}");
-                break;
+            // Push on change, and at least every ~100 ms as a keep-alive.
+            if state != last_pushed || ticks % 25 == 0 {
+                if let Err(e) = target.push(&state, opts.deadzone) {
+                    eprintln!("[xandstation] {tag}: update failed: {e:?}");
+                    break;
+                }
+                last_pushed = state;
             }
 
-            // ~250 Hz polling rate (4 ms sleep).
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
 
-        eprintln!("[xandstation] proxy({game_id}): thread exiting");
-        // `target` drops here → ViGEmBus unregisters the virtual pad automatically.
+        eprintln!("[xandstation] {tag}: thread exiting");
+        // `target` drops here → ViGEmBus unplugs the virtual pad.
     }
 }
 
@@ -369,15 +587,13 @@ mod win_impl {
 // Shared ControllerProxies state (all platforms)
 // ---------------------------------------------------------------------------
 
-/// Per-game proxy bookkeeping — stop flag + OS thread handle.
 #[cfg(windows)]
 struct ProxyHandle {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Registered as Tauri managed state in `lib.rs`. The `Arc<Mutex<…>>` inside
-/// is `Clone` (clones the pointer) so the type itself is cheaply cloneable.
+/// Registered as Tauri managed state in `lib.rs`.
 pub struct ControllerProxies {
     #[cfg(windows)]
     inner: Arc<Mutex<HashMap<String, ProxyHandle>>>,
@@ -411,8 +627,7 @@ impl ControllerProxies {
 // Public API (all platforms)
 // ---------------------------------------------------------------------------
 
-/// Return a snapshot of connected gamepads.  Best-effort: returns empty Vec
-/// on non-Windows or if gilrs initialisation fails.
+/// Snapshot of connected gamepads. Empty on non-Windows.
 pub async fn enumerate_devices() -> Vec<PhysicalController> {
     #[cfg(windows)]
     {
@@ -424,66 +639,183 @@ pub async fn enumerate_devices() -> Vec<PhysicalController> {
     }
 }
 
-/// Attempt to start a virtual Xbox 360 translation proxy for `game_id`.
-///
-/// The proxy is skipped (returns `Ok(())` without an active thread) when:
-/// - ViGEmBus is not installed.
-/// - No non-XInput gamepad is currently connected.
-/// - A proxy is already running for this game.
-///
-/// Proxy failures never surface as errors to the caller — they are logged and
-/// game launch continues normally.
-pub async fn start_proxy(proxies: &ControllerProxies, game_id: &str) -> anyhow::Result<()> {
+/// Start a translation proxy for `game_id` and wait (up to 5 s) until the
+/// virtual pad is plugged in, plus a short settle so Windows finishes
+/// registering it before the game enumerates input devices.
+pub async fn start_proxy(
+    proxies: &ControllerProxies,
+    game_id: &str,
+    opts: ProxyOptions,
+) -> anyhow::Result<ProxyStartReport> {
     #[cfg(windows)]
     {
-        let mut map = proxies.inner.lock().await;
-        if map.contains_key(game_id) {
-            // Already running for this game (shouldn't happen but guard it).
-            return Ok(());
-        }
+        // A stale proxy for this game (e.g. after a crash) is replaced.
+        stop_proxy(proxies, game_id).await;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
         let game_id_owned = game_id.to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<ProxyStartReport>();
 
         let thread = std::thread::Builder::new()
             .name(format!("ctrl-proxy-{game_id}"))
-            .spawn(move || win_impl::run_proxy_thread(stop_clone, game_id_owned))?;
+            .spawn(move || win_impl::run_proxy_thread(stop_clone, game_id_owned, opts, tx))?;
 
-        map.insert(
+        proxies.inner.lock().await.insert(
             game_id.to_string(),
-            ProxyHandle {
-                stop,
-                thread: Some(thread),
-            },
+            ProxyHandle { stop, thread: Some(thread) },
         );
+
+        let report = tokio::task::spawn_blocking(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(ProxyStartReport {
+                ready: false,
+                source_name: None,
+                error: Some("Timed out waiting for the virtual controller.".to_string()),
+            })
+        })
+        .await
+        .unwrap_or(ProxyStartReport {
+            ready: false,
+            source_name: None,
+            error: Some("Proxy start task failed.".to_string()),
+        });
+
+        if report.ready {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        } else {
+            stop_proxy(proxies, game_id).await;
+        }
+        Ok(report)
     }
     #[cfg(not(windows))]
     {
-        let _ = (proxies, game_id);
+        let _ = (proxies, game_id, opts);
+        Ok(ProxyStartReport {
+            ready: false,
+            source_name: None,
+            error: Some("Controller translation is only available on Windows.".to_string()),
+        })
     }
-    Ok(())
 }
 
 /// Signal the proxy for `game_id` to stop and wait for its thread to finish.
-/// Idempotent: safe to call if no proxy is running.
+/// Idempotent.
 pub async fn stop_proxy(proxies: &ControllerProxies, game_id: &str) {
     #[cfg(windows)]
     {
-        let mut map = proxies.inner.lock().await;
-        if let Some(mut handle) = map.remove(game_id) {
+        let handle = proxies.inner.lock().await.remove(game_id);
+        if let Some(mut handle) = handle {
             handle.stop.store(true, Ordering::Relaxed);
-            // Join outside the lock so we don't starve other callers.
-            drop(map);
             if let Some(t) = handle.thread.take() {
-                let _ = t.join();
+                let _ = tokio::task::spawn_blocking(move || t.join()).await;
             }
-            return;
         }
-        // Already removed — nothing to do.
     }
     #[cfg(not(windows))]
     {
         let _ = (proxies, game_id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_detection() {
+        assert_eq!(detect_kind("Xbox Controller", Some(0x045E)), ControllerKind::Xbox);
+        assert_eq!(detect_kind("Wireless Controller", Some(0x054C)), ControllerKind::Ds4);
+        assert_eq!(detect_kind("DualSense Wireless Controller", Some(0x054C)), ControllerKind::Ds5);
+        assert_eq!(detect_kind("Pro Controller", Some(0x057E)), ControllerKind::Switch);
+        assert_eq!(detect_kind("Wireless Controller", None), ControllerKind::Ds4);
+        assert_eq!(detect_kind("XInput Controller #1", None), ControllerKind::Xbox);
+        assert_eq!(detect_kind("8BitDo", Some(0x2DC8)), ControllerKind::Generic);
+    }
+
+    #[test]
+    fn source_ranking() {
+        use ControllerKind::*;
+        assert_eq!(source_rank(SourceFamily::Xbox, Xbox), Some(0));
+        assert_eq!(source_rank(SourceFamily::Xbox, Ds4), None);
+        assert_eq!(source_rank(SourceFamily::NonXbox, Xbox), None);
+        assert!(source_rank(SourceFamily::NonXbox, Ds4) < source_rank(SourceFamily::NonXbox, Generic));
+    }
+
+    #[test]
+    fn deadzone_zeroes_drift_and_keeps_full_range() {
+        assert_eq!(radial_deadzone(0.05, -0.04, 0.08), (0.0, 0.0));
+        let (x, y) = radial_deadzone(1.0, 0.0, 0.08);
+        assert!((x - 1.0).abs() < 1e-6 && y == 0.0);
+        let (x, _) = radial_deadzone(0.54, 0.0, 0.08);
+        assert!((x - 0.5).abs() < 1e-3);
+        assert_eq!(radial_deadzone(0.3, 0.3, 0.0), (0.3, 0.3));
+    }
+
+    #[test]
+    fn xreport_mapping() {
+        let s = PadState {
+            buttons: BTN_A | BTN_UP,
+            left_trigger: 1.0,
+            right_trigger: 0.0,
+            lx: -1.0,
+            ly: 1.0,
+            rx: 0.0,
+            ry: 0.0,
+        };
+        let r = s.to_xreport(0.0);
+        assert_eq!(r.buttons, BTN_A | BTN_UP);
+        assert_eq!(r.left_trigger, 255);
+        assert_eq!(r.right_trigger, 0);
+        assert_eq!(r.thumb_lx, -32767);
+        assert_eq!(r.thumb_ly, 32767);
+    }
+
+    #[test]
+    fn ds4_neutral_report() {
+        let r = PadState::default().to_ds4report(0.1);
+        assert_eq!(r.buttons, 8, "hat must be 'none' (8) at rest");
+        assert_eq!((r.thumb_lx, r.thumb_ly, r.thumb_rx, r.thumb_ry), (128, 128, 128, 128));
+        assert_eq!((r.trigger_l, r.trigger_r, r.special), (0, 0, 0));
+    }
+
+    #[test]
+    fn ds4_buttons_hat_and_axes() {
+        let s = PadState {
+            buttons: BTN_A | BTN_Y | BTN_START | BTN_UP | BTN_RIGHT | BTN_GUIDE,
+            left_trigger: 0.0,
+            right_trigger: 1.0,
+            lx: 0.0,
+            ly: 1.0, // stick up
+            rx: 0.0,
+            ry: 0.0,
+        };
+        let r = s.to_ds4report(0.0);
+        assert_eq!(r.buttons & 0xF, 1, "up+right = NE");
+        assert_ne!(r.buttons & (1 << 5), 0, "cross");
+        assert_ne!(r.buttons & (1 << 7), 0, "triangle");
+        assert_ne!(r.buttons & (1 << 13), 0, "options");
+        assert_ne!(r.buttons & (1 << 11), 0, "R2 digital");
+        assert_eq!(r.buttons & (1 << 10), 0, "L2 not pressed");
+        assert_eq!(r.trigger_r, 255);
+        assert_eq!(r.thumb_ly, 0, "DS4 Y axis: up = 0");
+        assert_eq!(r.special, 1);
+    }
+
+    #[test]
+    fn ds4_hat_all_directions() {
+        let dir = |b: u16| PadState { buttons: b, ..Default::default() }.to_ds4report(0.0).buttons & 0xF;
+        assert_eq!(dir(BTN_UP), 0);
+        assert_eq!(dir(BTN_UP | BTN_RIGHT), 1);
+        assert_eq!(dir(BTN_RIGHT), 2);
+        assert_eq!(dir(BTN_DOWN | BTN_RIGHT), 3);
+        assert_eq!(dir(BTN_DOWN), 4);
+        assert_eq!(dir(BTN_DOWN | BTN_LEFT), 5);
+        assert_eq!(dir(BTN_LEFT), 6);
+        assert_eq!(dir(BTN_UP | BTN_LEFT), 7);
+        assert_eq!(dir(BTN_UP | BTN_DOWN), 8);
     }
 }

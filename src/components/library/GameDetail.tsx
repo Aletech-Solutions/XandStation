@@ -18,6 +18,7 @@ import { Spinner } from '../ui/Spinner';
 import { assetUrl } from '../../utils/assetUrl';
 import { gameBackgroundUrl, gameThumbnailUrl } from '../../utils/gameImages';
 import { RichDescription } from './RichDescription';
+import { PlayWithBar } from '../controller/InputDevice';
 
 interface GameDetailProps {
   game: Game;
@@ -274,7 +275,8 @@ export function GameDetail({ game, onEditClick, onScriptsClick, onIdentifyClick 
       </div>
 
       {/* Launch button */}
-      <div className="px-5 py-4 border-t border-zinc-800 shrink-0">
+      <div className="px-5 py-4 border-t border-zinc-800 shrink-0 space-y-3">
+        <PlayWithBar gameId={game.id} />
         <Button
           size="lg"
           className="w-full justify-center"

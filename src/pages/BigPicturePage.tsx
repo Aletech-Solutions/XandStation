@@ -48,6 +48,7 @@ import { ProfileModal } from '../components/library/ProfileModal';
 import { BigPictureMarketplace } from '../components/bigpicture/BigPictureMarketplace';
 import { GameStorageSection } from '../components/library/GameStorageSection';
 import { quitApp } from '../lib/quitApp';
+import { PlayWithBar } from '../components/controller/InputDevice';
 
 // ---------- Categories ----------
 
@@ -1274,7 +1275,10 @@ function DetailsOverlay({
         {/* Buttons — self-end so they hug the row bottom even though the
             grid is now `items-start`, keeping the Play/Favorite cluster
             visually aligned with the cover's lower edge. */}
-        <div className="flex items-center gap-3 self-end pb-2">
+        <div className="flex flex-col gap-3 self-end pb-2 w-[25rem] max-w-full">
+          {/* Pick the controller before pressing Play */}
+          <PlayWithBar gameId={game.id} tone="bigpicture" />
+          <div className="flex items-center gap-3">
           <button
             onClick={onLaunch}
             disabled={isLaunching || running}
@@ -1294,6 +1298,7 @@ function DetailsOverlay({
             <Star size={16} fill={game.is_favorite ? 'currentColor' : 'none'} />
             {game.is_favorite ? 'Unfavorite' : 'Favorite'}
           </button>
+          </div>
         </div>
       </div>
 

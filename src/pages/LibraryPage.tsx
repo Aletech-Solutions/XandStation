@@ -41,6 +41,7 @@ import { assetUrl } from '../utils/assetUrl';
 import { gameBackgroundUrl, gameThumbnailUrl } from '../utils/gameImages';
 import { formatPlayTime, formatLastPlayed } from '../hooks/usePlayTime';
 import type { SortField, Game } from '../types';
+import { PlayWithBar } from '../components/controller/InputDevice';
 
 const SORT_OPTIONS: { value: SortField; label: string }[] = [
   { value: 'title', label: 'Title' },
@@ -527,6 +528,9 @@ function SelectedGameView({
                 <Settings size={16} />
               </button>
             </div>
+
+            {/* Which controller you're about to play with */}
+            <PlayWithBar gameId={game.id} className="mt-4 max-w-md" />
           </div>
         </div>
       </div>

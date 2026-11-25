@@ -14,6 +14,7 @@ import type {
   ViewMode,
 } from '../types';
 import { api } from '../api';
+import { useInputStore } from './input';
 
 interface GameExitedPayload {
   game_id: string;
@@ -173,6 +174,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     try {
       const result = await api.launch.game(gameId);
       set({ isLaunching: false, runningGameId: gameId });
+      if (result.success && result.input_summary) {
+        useInputStore.getState().setLastLaunch({
+          gameId,
+          summary: result.input_summary,
+          notes: result.input_notes ?? [],
+          at: Date.now(),
+        });
+      }
       if (!result.success && result.error_message) {
         set({ launchError: result.error_message, runningGameId: null });
       }
@@ -254,6 +263,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   selectUserProfile: async (id) => {
     await api.userProfiles.select(id);
     set({ activeUserProfileId: id });
+    // Controller settings are per profile.
+    useInputStore.getState().load();
   },
 
   createUserProfile: async (request) => {

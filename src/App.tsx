@@ -11,6 +11,7 @@ import { OnboardingModal } from './components/onboarding/OnboardingModal';
 import { applyTheme, loadTheme } from './hooks/useTheme';
 import { quitApp } from './lib/quitApp';
 import { api } from './api';
+import { LaunchInputToast } from './components/controller/InputDevice';
 
 const SPLASH_KEY = 'xandstation:splash_seen';
 
@@ -210,6 +211,9 @@ export default function App() {
       )}
 
       {showOnboarding && <OnboardingModal onFinished={() => undefined} />}
+
+      {/* What the controller layer did on the last launch */}
+      <LaunchInputToast />
     </>
   );
 }

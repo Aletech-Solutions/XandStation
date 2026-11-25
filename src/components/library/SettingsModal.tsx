@@ -34,7 +34,15 @@ import { Button } from '../ui/Button';
 import { BulkTrailerModal } from './BulkTrailerModal';
 import { BulkMetadataModal } from './BulkMetadataModal';
 import { StorageDrivesSection } from './StorageDrivesSection';
-import type { ControllerSettings, PhysicalController, VigemStatus, YtdlpStatus } from '../../types';
+import type { ControllerSettings, HidHideStatus, PhysicalController, VigemStatus, YtdlpStatus } from '../../types';
+import {
+  DeviceGlyph,
+  InputDeviceCards,
+  InputPlanLine,
+  useInputPlan,
+  useInputSettings,
+} from '../controller/InputDevice';
+import { useInputStore } from '../../store/input';
 
 interface SettingsModalProps {
   open: boolean;
@@ -77,12 +85,29 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
     global_enabled: true,
     global_mode: 'proxy',
     ds4windows_path: null,
+    input_device: 'auto',
+    ds4_backend: 'builtin',
+    stick_deadzone: 8,
+    hide_physical: false,
   });
   const [devices, setDevices] = useState<PhysicalController[]>([]);
   const [refreshingDevices, setRefreshingDevices] = useState(false);
   const [savingDs4Path, setSavingDs4Path] = useState(false);
   const [ds4Running, setDs4Running] = useState(false);
   const [ds4Toggling, setDs4Toggling] = useState(false);
+  const [hidhide, setHidhide] = useState<HidHideStatus>({ installed: false });
+
+  // Input device (keyboard / Xbox / PlayStation / auto) — shared store so the
+  // Play-button pickers stay in sync with this section.
+  const inputSettings = useInputSettings();
+  const patchInput = useInputStore((s) => s.patch);
+  const loadInput = useInputStore((s) => s.load);
+  const touchInput = useInputStore((s) => s.touch);
+  const generalPlan = useInputPlan(null);
+  const [deadzoneDraft, setDeadzoneDraft] = useState(8);
+  useEffect(() => {
+    if (inputSettings) setDeadzoneDraft(inputSettings.stick_deadzone);
+  }, [inputSettings?.stick_deadzone]);
 
   // --- XandVault storage ---
   const [vaultHost, setVaultHost] = useState('localhost');
@@ -134,6 +159,8 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
       .then((v: string | null) => setBpTemplate(v || 'default'))
       .catch(console.error);
     api.controllers.vigemStatus().then(setVigem).catch(console.error);
+    api.controllers.hidhideStatus().then(setHidhide).catch(console.error);
+    loadInput();
     api.controllers.getSettings().then(setCtrlSettings).catch(console.error);
     api.controllers.listDevices().then(setDevices).catch(console.error);
     api.controllers.ds4WindowsRunning().then(setDs4Running).catch(console.error);
@@ -213,20 +240,11 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
     try {
       const status = await api.controllers.vigemInstall();
       setVigem(status);
+      touchInput();
     } catch (e: unknown) {
       setVigemError(e instanceof Error ? e.message : String(e));
     } finally {
       setInstallingVigem(false);
-    }
-  };
-
-  const handleSetMode = async (mode: string) => {
-    try {
-      const s = await api.controllers.setGlobalMode(mode);
-      setCtrlSettings(s);
-      setVigemError('');
-    } catch (e: unknown) {
-      setVigemError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -241,6 +259,7 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
       const s = await api.controllers.setDs4WindowsPath(path);
       setCtrlSettings(s);
       setVigemError('');
+      touchInput();
     } catch (e: unknown) {
       setVigemError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -253,6 +272,7 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
     try {
       const s = await api.controllers.setDs4WindowsPath(null);
       setCtrlSettings(s);
+      touchInput();
     } catch (e: unknown) {
       setVigemError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -764,12 +784,26 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
         <section className="border-t border-zinc-800 pt-5">
           <h3 className="text-sm font-semibold text-zinc-200 mb-1 flex items-center gap-2">
             <Gamepad2 size={14} className="text-violet-300" />
-            Controller Compatibility
+            Controllers
           </h3>
-          <p className="text-xs text-zinc-400 mb-4">
-            Translate DInput / HID gamepads (DualShock, DualSense, Switch Pro,
-            generic) into a virtual Xbox 360 controller so XInput-only games
-            receive input. Uses the open-source{' '}
+          <p className="text-xs text-zinc-400 mb-3">
+            Pick what you play with. Every time you press Play, XandStation sets up the matching
+            compatibility layer. You can also switch it next to any Play button.
+          </p>
+
+          <InputDeviceCards />
+
+          {/* What happens on Play, right now */}
+          <div className="mt-3 mb-4 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-2.5">
+            <p className="text-[10px] uppercase tracking-wide text-zinc-500 mb-1">When you press Play</p>
+            <InputPlanLine plan={generalPlan} showDetail />
+          </div>
+
+          <p className="text-xs font-medium text-zinc-400 uppercase tracking-wide mb-2">
+            Drivers &amp; tools
+          </p>
+          <p className="text-xs text-zinc-500 mb-3">
+            The built-in layer creates virtual controllers with the open-source{' '}
             <button
               onClick={() =>
                 openUrl('https://github.com/nefarius/ViGEmBus').catch(console.error)
@@ -833,46 +867,132 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
             </div>
           )}
 
-          {/* Global mode chips */}
-          <p className="text-xs font-medium text-zinc-400 uppercase tracking-wide mb-2">
-            Controller mode
-          </p>
-          <div className="flex gap-2 mb-4">
-            {(
-              [
-                { id: 'proxy', label: 'Virtual Xbox 360', hint: 'ViGEm proxy' },
-                { id: 'none', label: 'Off', hint: 'Raw input' },
-              ] as const
-            ).map(({ id, label, hint }) => {
-              const active = ctrlSettings.global_mode === id;
-              const disabled = id === 'proxy' && !vigem.can_create_virtual;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => !disabled && handleSetMode(id)}
-                  title={hint}
-                  className={[
-                    'flex-1 py-2 px-2 rounded-lg border text-xs transition-colors',
-                    active
-                      ? 'bg-violet-600/80 border-violet-500 text-white'
-                      : 'bg-zinc-800 border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600',
-                    disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer',
-                  ].join(' ')}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
+          {/* Per-device options */}
+          {(inputSettings?.input_device === 'playstation' || inputSettings?.input_device === 'auto') && inputSettings && (
+            <div className="border border-zinc-800 rounded-xl p-3 mb-3 bg-zinc-900/40 space-y-3">
+              <p className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+                <DeviceGlyph device="playstation" size={15} /> PlayStation controller
+              </p>
+              <div role="radiogroup" aria-label="PlayStation translation" className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    {
+                      id: 'builtin',
+                      label: 'Built-in (recommended)',
+                      hint: 'Virtual Xbox 360 via ViGEmBus. Plugged in before the game starts and kept alive through Bluetooth drops, so GTA IV-era games keep it as player 1.',
+                    },
+                    {
+                      id: 'ds4windows',
+                      label: 'DS4Windows',
+                      hint: 'Use your DS4Windows profiles (macros, gyro, lightbar). Started before the game, closed after.',
+                    },
+                  ] as const
+                ).map(({ id, label, hint }) => {
+                  const active = inputSettings.ds4_backend === id;
+                  const missing = id === 'ds4windows' && !ctrlSettings.ds4windows_path;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => patchInput({ ds4_backend: id })}
+                      className={[
+                        'text-left rounded-lg border px-3 py-2 transition-colors',
+                        active
+                          ? 'bg-violet-600/15 border-violet-500 text-white'
+                          : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-600',
+                      ].join(' ')}
+                    >
+                      <div className="text-xs font-semibold">{label}</div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">{hint}</div>
+                      {missing && (
+                        <div className="text-[10px] text-amber-400 mt-1">Set the DS4Windows path below first.</div>
+                      )}
+                      {id === 'builtin' && !vigem.can_create_virtual && (
+                        <div className="text-[10px] text-amber-400 mt-1">Needs ViGEmBus (install below).</div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {inputSettings.ds4_backend === 'builtin' && (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label htmlFor="stick-deadzone" className="text-xs text-zinc-300">
+                        Stick deadzone
+                      </label>
+                      <span className="text-xs tabular-nums text-zinc-400">{deadzoneDraft}%</span>
+                    </div>
+                    <input
+                      id="stick-deadzone"
+                      type="range"
+                      min={0}
+                      max={30}
+                      step={1}
+                      value={deadzoneDraft}
+                      onChange={(e) => setDeadzoneDraft(Number(e.target.value))}
+                      onPointerUp={() => patchInput({ stick_deadzone: deadzoneDraft })}
+                      onKeyUp={() => patchInput({ stick_deadzone: deadzoneDraft })}
+                      className="w-full accent-violet-500"
+                    />
+                    <p className="text-[10px] text-zinc-500 mt-0.5">
+                      Raise it if the camera or character drifts with the stick at rest (common on worn DualShock 4s). 8% suits most pads.
+                    </p>
+                  </div>
+
+                  <label className="flex items-start gap-3 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 accent-violet-500"
+                      checked={inputSettings.hide_physical}
+                      onChange={(e) => patchInput({ hide_physical: e.target.checked })}
+                    />
+                    <span>
+                      <span className="text-xs text-zinc-200">Hide the real controller from games</span>
+                      <span className="block text-[10px] text-zinc-500 mt-0.5">
+                        Stops double input in games that read both the PlayStation pad and the virtual Xbox pad. Uses HidHide
+                        {hidhide.installed ? ' (installed)' : ' (not installed — see below)'}; needs XandStation running as administrator.
+                      </span>
+                    </span>
+                  </label>
+                </>
+              )}
+            </div>
+          )}
+
+          {(inputSettings?.input_device === 'xbox' || inputSettings?.input_device === 'auto') && (
+            <div className="border border-zinc-800 rounded-xl p-3 mb-3 bg-zinc-900/40">
+              <p className="text-xs font-semibold text-zinc-200 flex items-center gap-2 mb-1.5">
+                <DeviceGlyph device="xbox" size={15} /> Xbox controller
+              </p>
+              <ul className="text-[11px] text-zinc-400 space-y-1 list-disc pl-4">
+                <li>Passed straight to the game as XInput, no extra software.</li>
+                <li>DS4Windows is closed before launch so its virtual pads can&apos;t take the player 1 slot (GTA IV and other GFWL-era games only listen to player 1).</li>
+                <li>
+                  Very old DirectInput-only games (pre-2006) see an Xbox pad with both triggers on one axis. Set that game&apos;s
+                  controller option to <span className="text-zinc-200">Virtual DualShock 4</span> in Edit Game.
+                </li>
+                <li>Keyboard-only games: use <span className="text-zinc-200">Key mapping</span> in Edit Game — it now works with Xbox pads too.</li>
+              </ul>
+            </div>
+          )}
+
+          {inputSettings?.input_device === 'keyboard' && (
+            <div className="border border-zinc-800 rounded-xl p-3 mb-3 bg-zinc-900/40 text-[11px] text-zinc-400">
+              Games launch with no controller translation, and DS4Windows is closed so no virtual pad sends stray input.
+              Per-game controller options are ignored while Keyboard is selected.
+            </div>
+          )}
 
           {/* DS4Windows path + Open button — always visible so the user
               can configure DS4Windows profiles. Per-game "DS4Windows" override
               uses this path to auto-launch/stop DS4Windows around the game. */}
           <div className="mb-4">
             <p className="text-xs font-medium text-zinc-400 uppercase tracking-wide mb-1.5">
-              DS4Windows path
+              DS4Windows path <span className="normal-case text-zinc-600">(optional)</span>
             </p>
             <div className="flex gap-2 items-center">
               <input
@@ -974,6 +1094,37 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
                   </p>
                 </div>
               </label>
+            )}
+          </div>
+
+          {/* HidHide (optional) */}
+          <div className="flex items-center gap-3 bg-zinc-900/60 border border-zinc-800 rounded-xl px-3 py-2.5 mb-4">
+            <span
+              className={['w-2 h-2 rounded-full', hidhide.installed ? 'bg-emerald-400' : 'bg-zinc-600'].join(' ')}
+              aria-hidden
+            />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-zinc-200">
+                HidHide{' '}
+                {hidhide.installed ? (
+                  <span className="text-emerald-300">installed</span>
+                ) : (
+                  <span className="text-zinc-500">not installed (optional)</span>
+                )}
+              </div>
+              <div className="text-[10px] text-zinc-500">
+                Only needed for &quot;Hide the real controller from games&quot;.
+              </div>
+            </div>
+            {!hidhide.installed && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => openUrl('https://github.com/nefarius/HidHide/releases').catch(console.error)}
+              >
+                <ExternalLink size={13} className="mr-1.5" />
+                Get HidHide
+              </Button>
             )}
           </div>
 

@@ -4,26 +4,25 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::services::active_profile::ActiveProfile;
-use crate::services::{controller_proxy, db, ds4windows, keymap_proxy, launcher};
-use crate::services::controller_proxy::ControllerProxies;
+use crate::services::{controller_proxy, db, ds4windows, hidhide, keymap_proxy, launcher};
+use crate::services::controller_proxy::{ControllerProxies, ProxyOptions, VirtualTarget};
+use crate::services::input_plan::{Layer, SourceFamily};
 use crate::services::emulator_definitions::Registry;
 use crate::services::keymap_proxy::KeymapProxies;
 use crate::services::launcher::{EmulatorContext, RunningProcesses};
 use crate::services::template;
-
-#[derive(Debug, Clone, PartialEq)]
-enum ControllerMode {
-    Proxy,
-    Ds4Windows,
-    Keymap,
-    None,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchGameResponse {
     pub history_id: String,
     pub success: bool,
     pub error_message: Option<String>,
+    /// e.g. "PlayStation → virtual Xbox 360" — shown after launch.
+    #[serde(default)]
+    pub input_summary: Option<String>,
+    /// Problems with the controller layer (the game still launched).
+    #[serde(default)]
+    pub input_notes: Vec<String>,
 }
 
 /// Payload emitted to the frontend when a game exits.
@@ -52,6 +51,8 @@ pub async fn launch_game(
             history_id: String::new(),
             success: false,
             error_message: Some("Game is already running.".to_string()),
+            input_summary: None,
+            input_notes: vec![],
         });
     }
 
@@ -139,97 +140,91 @@ pub async fn launch_game(
         None
     };
 
-    // Resolve controller mode for this game.
-    let ctrl_mode = {
-        let per_game = game.controller_translation.as_deref().unwrap_or("default");
-        match per_game {
-            "always" => ControllerMode::Proxy,
-            "ds4windows" => ControllerMode::Ds4Windows,
-            "keymap" => ControllerMode::Keymap,
-            "never" => ControllerMode::None,
-            _ => {
-                let global_mode = if let Ok(Some(m)) =
-                    db::get_setting(&profile_pool, "controller.global_mode").await
-                {
-                    let m = m.trim().to_string();
-                    match m.as_str() {
-                        "proxy" | "none" => m,
-                        "ds4windows" => "proxy".to_string(),
-                        _ => "proxy".to_string(),
-                    }
-                } else {
-                    let enabled = db::get_setting(&profile_pool, "controller.translation_enabled")
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|v| v.trim() != "0")
-                        .unwrap_or(true);
-                    if enabled {
-                        "proxy".to_string()
-                    } else {
-                        "none".to_string()
-                    }
-                };
-                match global_mode.as_str() {
-                    "none" => ControllerMode::None,
-                    _ => ControllerMode::Proxy,
-                }
-            }
-        }
-    };
+    // Resolve and apply the controller plan for this game: the device the
+    // user selected (keyboard / Xbox / PlayStation / auto) plus any per-game
+    // override. Every step is best-effort and never blocks the launch.
+    let (plan, ctrl_settings) =
+        crate::commands::controller::build_plan(&profile_pool, Some(&game)).await;
+    eprintln!("[xandstation] input plan for '{}': {:?}", game.title, plan);
 
+    let mut input_notes: Vec<String> = plan.warnings.clone();
     let proxies_clone: ControllerProxies = (*proxies).clone();
     let keymap_proxies_clone: KeymapProxies = (*keymap_proxies).clone();
-    match ctrl_mode {
-        ControllerMode::Proxy | ControllerMode::None => {
-            if ds4windows::is_running().await {
-                eprintln!(
-                    "[xandstation] ds4windows: stopping leftover instance before non-DS4 game"
-                );
-                ds4windows::stop().await;
-            }
-            if ctrl_mode == ControllerMode::Proxy {
-                if let Err(e) = controller_proxy::start_proxy(&proxies_clone, &game_id).await {
-                    eprintln!("[xandstation] controller proxy start failed (non-fatal): {e}");
-                }
-            }
-        }
-        ControllerMode::Ds4Windows => {
-            let ds4_path = db::get_setting(&profile_pool, "controller.ds4windows_path")
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let ds4_path = ds4_path.trim().to_string();
-            if !ds4_path.is_empty() {
-                if let Err(e) = ds4windows::start(&ds4_path).await {
-                    eprintln!("[xandstation] DS4Windows start failed (non-fatal): {e}");
-                }
+
+    if plan.stop_ds4windows && ds4windows::is_running().await {
+        eprintln!("[xandstation] ds4windows: closing it so it can't add stray virtual pads");
+        ds4windows::stop().await;
+    }
+
+    let mut started_proxy = false;
+    let mut started_ds4 = false;
+    let mut started_keymap = false;
+    let mut hide_session: Option<hidhide::HideSession> = None;
+
+    match plan.layer {
+        Layer::Native => {}
+        Layer::VirtualXbox | Layer::VirtualDs4 => {
+            let target = if plan.layer == Layer::VirtualXbox {
+                VirtualTarget::Xbox360
             } else {
-                eprintln!("[xandstation] DS4Windows mode selected but no path configured");
+                VirtualTarget::DualShock4
+            };
+            if plan.hide_physical {
+                // Hide before the virtual pad exists so only the real one is caught.
+                let vids: &[&str] = match plan.source {
+                    SourceFamily::Xbox => &["VID_045E"],
+                    SourceFamily::NonXbox => &["VID_054C", "VID_057E"],
+                };
+                match hidhide::hide_for_session(vids).await {
+                    Ok(s) if !s.is_empty() => hide_session = Some(s),
+                    Ok(_) => {}
+                    Err(e) => input_notes.push(format!("Couldn't hide the real controller: {e}.")),
+                }
+            }
+            let opts = ProxyOptions {
+                target,
+                source: plan.source,
+                deadzone: ctrl_settings.stick_deadzone as f32 / 100.0,
+            };
+            match controller_proxy::start_proxy(&proxies_clone, &game_id, opts).await {
+                Ok(r) if r.ready => started_proxy = true,
+                Ok(r) => input_notes.push(
+                    r.error.unwrap_or_else(|| "The virtual controller couldn't start.".to_string()),
+                ),
+                Err(e) => input_notes.push(format!("The virtual controller couldn't start: {e}")),
+            }
+            if !started_proxy {
+                if let Some(s) = hide_session.take() {
+                    hidhide::restore(s).await;
+                }
             }
         }
-        ControllerMode::Keymap => {
-            if ds4windows::is_running().await {
-                eprintln!(
-                    "[xandstation] ds4windows: stopping leftover instance before keymap game"
-                );
-                ds4windows::stop().await;
-            }
+        Layer::Ds4Windows => match ctrl_settings.ds4windows_path.as_deref() {
+            Some(path) => match ds4windows::start(path).await {
+                Ok(()) => started_ds4 = true,
+                Err(e) => input_notes.push(format!("DS4Windows didn't start: {e}")),
+            },
+            None => input_notes.push("DS4Windows path isn't set.".to_string()),
+        },
+        Layer::Keymap => {
             let mappings = db::list_key_mappings(&profile_pool, &game_id)
                 .await
                 .unwrap_or_default();
-            if mappings.is_empty() {
-                eprintln!(
-                    "[xandstation] keymap: no mappings configured for game '{game_id}', skipping proxy"
-                );
-            } else if let Err(e) =
-                keymap_proxy::start_keymap_proxy(&keymap_proxies_clone, &game_id, mappings).await
+            match keymap_proxy::start_keymap_proxy(
+                &keymap_proxies_clone,
+                &game_id,
+                mappings,
+                plan.source,
+            )
+            .await
             {
-                eprintln!("[xandstation] keymap proxy start failed (non-fatal): {e}");
+                Ok(()) => started_keymap = true,
+                Err(e) => input_notes.push(format!("Key mapping didn't start: {e}")),
             }
         }
     }
+
+    let input_summary = plan.title.clone();
 
     let pool_bg = profile_pool.clone();
     let app_bg = app.clone();
@@ -237,10 +232,8 @@ pub async fn launch_game(
     let running_for_spawn = running.inner().clone();
     let proxies_bg = proxies_clone;
     let keymap_proxies_bg = keymap_proxies_clone;
-    let started_proxy = ctrl_mode == ControllerMode::Proxy;
-    let started_ds4 = ctrl_mode == ControllerMode::Ds4Windows;
-    let started_keymap = ctrl_mode == ControllerMode::Keymap;
 
+    let hide_session_for_exit = hide_session.clone();
     let spawned = match launcher::spawn_game(
         &game,
         &scripts,
@@ -252,6 +245,7 @@ pub async fn launch_game(
             let gid = game_id_bg;
             let proxies_exit = proxies_bg;
             let keymap_proxies_exit = keymap_proxies_bg;
+            let hide_session = hide_session_for_exit;
             async move {
                 if started_proxy {
                     controller_proxy::stop_proxy(&proxies_exit, &gid).await;
@@ -261,6 +255,9 @@ pub async fn launch_game(
                 }
                 if started_keymap {
                     keymap_proxy::stop_keymap_proxy(&keymap_proxies_exit, &gid).await;
+                }
+                if let Some(s) = hide_session {
+                    hidhide::restore(s).await;
                 }
 
                 let elapsed = result
@@ -291,6 +288,19 @@ pub async fn launch_game(
     {
         Ok(s) => s,
         Err(e) => {
+            // The game never started: undo the controller layer now.
+            if started_proxy {
+                controller_proxy::stop_proxy(&proxies, &game_id).await;
+            }
+            if started_ds4 {
+                ds4windows::stop().await;
+            }
+            if started_keymap {
+                keymap_proxy::stop_keymap_proxy(&keymap_proxies, &game_id).await;
+            }
+            if let Some(s) = hide_session {
+                hidhide::restore(s).await;
+            }
             let msg = e
                 .chain()
                 .map(|cause| cause.to_string())
@@ -304,6 +314,8 @@ pub async fn launch_game(
         history_id: spawned.history_id,
         success: true,
         error_message: None,
+        input_summary: Some(input_summary),
+        input_notes,
     })
 }
 

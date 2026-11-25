@@ -312,6 +312,10 @@ export interface CreateScriptRequest {
 export interface LaunchGameResponse {
   history_id: string;
   success: boolean;
+  /** e.g. "PlayStation → virtual Xbox 360" — what the controller layer did. */
+  input_summary?: string | null;
+  /** Controller-layer problems (the game still launched). */
+  input_notes?: string[];
   exit_code?: number;
   error_message?: string;
   pre_script_log?: string;
@@ -423,8 +427,48 @@ export interface PhysicalController {
   native_xinput: boolean;
 }
 
-/** Per-game controller override value. */
-export type ControllerOverride = 'default' | 'always' | 'never' | 'ds4windows' | 'keymap';
+/** Per-game controller override value.
+ *  default    = follow the selected input device
+ *  keymap     = controller buttons → keyboard keys
+ *  always     = force virtual Xbox 360 (XInput) for non-Xbox pads
+ *  dinput     = Xbox pad → virtual DualShock 4 (DirectInput-only classics)
+ *  ds4windows = run DS4Windows for this game
+ *  never      = raw input, no translation (anti-cheat) */
+export type ControllerOverride = 'default' | 'always' | 'never' | 'ds4windows' | 'keymap' | 'dinput';
+
+/** What the user is playing with. */
+export type InputDevice = 'auto' | 'keyboard' | 'xbox' | 'playstation';
+
+/** How a PlayStation pad becomes an Xbox pad. */
+export type Ds4Backend = 'builtin' | 'ds4windows';
+
+export type InputLayer = 'native' | 'virtual_xbox' | 'virtual_ds4' | 'ds4_windows' | 'keymap';
+
+/** What happens with controllers when a game is launched (from the backend
+ *  resolver, so it always matches what the launcher really does). */
+export interface InputPlan {
+  device: Exclude<InputDevice, 'auto'>;
+  auto_detected: boolean;
+  layer: InputLayer;
+  source: 'non_xbox' | 'xbox';
+  hide_physical: boolean;
+  stop_ds4windows: boolean;
+  title: string;
+  detail: string;
+  warnings: string[];
+}
+
+export interface HidHideStatus {
+  installed: boolean;
+  cli_path?: string | null;
+}
+
+export interface ControllerSettingsPatch {
+  input_device?: InputDevice;
+  ds4_backend?: Ds4Backend;
+  stick_deadzone?: number;
+  hide_physical?: boolean;
+}
 
 export interface KeyMapping {
   id: string;
@@ -443,9 +487,15 @@ export interface KeyMappingInput {
 
 export interface ControllerSettings {
   global_enabled: boolean;
-  /** "proxy" | "none" */
+  /** Legacy: "proxy" | "none". Superseded by `input_device`. */
   global_mode: string;
   ds4windows_path?: string | null;
+  input_device: InputDevice;
+  ds4_backend: Ds4Backend;
+  /** Radial stick deadzone for the built-in layer, 0–30 %. */
+  stick_deadzone: number;
+  /** Hide the real pad from games with HidHide while translating. */
+  hide_physical: boolean;
 }
 
 export interface AppSettings {

@@ -50,6 +50,7 @@ import { SettingsModal } from '../components/library/SettingsModal';
 import { ProfileModal } from '../components/library/ProfileModal';
 import { BigPictureMarketplace } from '../components/bigpicture/BigPictureMarketplace';
 import { GameStorageSection } from '../components/library/GameStorageSection';
+import { PlayWithBar } from '../components/controller/InputDevice';
 
 const SWITCH_CYAN = '#0ab9e6';
 
@@ -1018,6 +1019,7 @@ function DetailsPage({
           ))}
 
           <div className="mt-6 pt-4 border-t border-white/5 space-y-1">
+            <PlayWithBar gameId={game.id} tone="bigpicture" iconsOnly className="px-1 pb-2" />
             <button
               onClick={onLaunch}
               disabled={isLaunching || running}

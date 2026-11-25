@@ -189,7 +189,7 @@ export function useGamepad(): { connected: boolean; kind: ControllerKind } {
   return state;
 }
 
-function detectKind(id?: string): ControllerKind {
+export function detectKind(id?: string): ControllerKind {
   if (!id) return 'keyboard';
   const s = id.toLowerCase();
   if (s.includes('dualshock') || s.includes('dualsense') || s.includes('sony') || s.includes('054c')) {

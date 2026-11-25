@@ -20,6 +20,9 @@ use std::sync::{
 use tokio::sync::Mutex;
 
 use crate::domain::key_mapping::KeyMapping;
+#[cfg(windows)]
+use crate::services::controller_proxy;
+use crate::services::input_plan::SourceFamily;
 
 // ---------------------------------------------------------------------------
 // Windows implementation
@@ -33,17 +36,6 @@ pub mod win_impl {
         SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
         VIRTUAL_KEY,
     };
-
-    // Microsoft vendor ID — used to skip Xbox controllers (same as controller_proxy.rs).
-    const MICROSOFT_VID: u16 = 0x045E;
-
-    fn is_xbox_by_name_or_vid(name: &str, vid: Option<u16>) -> bool {
-        if vid == Some(MICROSOFT_VID) {
-            return true;
-        }
-        let n = name.to_lowercase();
-        n.contains("xbox") || n.contains("xinput")
-    }
 
     /// Map a keyboard key name (as stored in the DB / configured in the UI)
     /// to a Win32 Virtual Key code.
@@ -161,6 +153,7 @@ pub mod win_impl {
         stop: Arc<AtomicBool>,
         game_id: String,
         mappings: Vec<KeyMapping>,
+        source: SourceFamily,
     ) {
         let lookup = build_lookup(&mappings);
         if lookup.is_empty() {
@@ -179,15 +172,20 @@ pub mod win_impl {
         // Drain queued events so the connected-gamepad list is current.
         while gilrs.next_event().is_some() {}
 
+        // Read the pad family the user selected (Xbox pads included).
         let pad_id = gilrs
             .gamepads()
-            .find(|(_, gp)| !is_xbox_by_name_or_vid(gp.name(), gp.vendor_id()))
-            .map(|(id, _)| id);
+            .filter_map(|(id, gp)| {
+                let kind = controller_proxy::detect_kind(gp.name(), gp.vendor_id());
+                controller_proxy::source_rank(source, kind).map(|r| (r, id))
+            })
+            .min_by_key(|(r, _)| *r)
+            .map(|(_, id)| id);
 
         let pad_id = match pad_id {
             Some(id) => id,
             None => {
-                eprintln!("[xandstation] keymap({game_id}): no non-XInput gamepad, thread exiting");
+                eprintln!("[xandstation] keymap({game_id}): no {source:?} gamepad connected, thread exiting");
                 return;
             }
         };
@@ -385,6 +383,7 @@ pub async fn start_keymap_proxy(
     proxies: &KeymapProxies,
     game_id: &str,
     mappings: Vec<KeyMapping>,
+    source: SourceFamily,
 ) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
@@ -399,7 +398,7 @@ pub async fn start_keymap_proxy(
 
         let thread = std::thread::Builder::new()
             .name(format!("keymap-proxy-{game_id}"))
-            .spawn(move || win_impl::run_keymap_thread(stop_clone, game_id_owned, mappings))?;
+            .spawn(move || win_impl::run_keymap_thread(stop_clone, game_id_owned, mappings, source))?;
 
         map.insert(
             game_id.to_string(),
@@ -411,7 +410,7 @@ pub async fn start_keymap_proxy(
     }
     #[cfg(not(windows))]
     {
-        let _ = (proxies, game_id, mappings);
+        let _ = (proxies, game_id, mappings, source);
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "xandstation"
-version = "2.0.3"
+version = "2.1.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -48,5 +48,6 @@ windows = { version = "0.58", features = [
     "Win32_System_Diagnostics_ToolHelp",
 ] }
 # ViGEmBus client — only needed on Windows where the driver exists.
-vigem-client = "0.1"
+# `unstable_ds4` enables the virtual DualShock 4 target (Xbox → DS4 layer).
+vigem-client = { version = "0.1", features = ["unstable_ds4"] }
 

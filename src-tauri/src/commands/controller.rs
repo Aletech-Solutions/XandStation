@@ -2,15 +2,25 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tauri::{AppHandle, State};
 
+use crate::domain::game::Game;
 use crate::domain::key_mapping::{KeyMapping, KeyMappingInput};
 use crate::services::active_profile::ActiveProfile;
-use crate::services::{controller_proxy, db, ds4windows, vigem};
-use crate::services::controller_proxy::PhysicalController;
+use crate::services::{controller_proxy, db, ds4windows, hidhide, vigem};
+use crate::services::controller_proxy::{ControllerKind, PhysicalController};
+use crate::services::hidhide::HidHideStatus;
+use crate::services::input_plan::{self, Ds4Backend, InputDevice, InputPlan, PlanInputs};
 use crate::services::vigem::VigemStatus;
 
 const SETTING_CTRL_ENABLED: &str = "controller.translation_enabled";
 const SETTING_CTRL_MODE: &str = "controller.global_mode";
 const SETTING_DS4W_PATH: &str = "controller.ds4windows_path";
+const SETTING_INPUT_DEVICE: &str = "controller.input_device";
+const SETTING_DS4_BACKEND: &str = "controller.ds4_backend";
+const SETTING_DEADZONE: &str = "controller.stick_deadzone";
+const SETTING_HIDE_PHYSICAL: &str = "controller.hide_physical";
+
+/// Default radial stick deadzone, percent.
+pub const DEFAULT_DEADZONE_PCT: u8 = 8;
 
 // ---------------------------------------------------------------------------
 // Response types
@@ -21,6 +31,23 @@ pub struct ControllerSettings {
     pub global_enabled: bool,
     pub global_mode: String,
     pub ds4windows_path: Option<String>,
+    /// "auto" | "keyboard" | "xbox" | "playstation"
+    pub input_device: InputDevice,
+    /// "builtin" | "ds4windows"
+    pub ds4_backend: Ds4Backend,
+    /// Radial stick deadzone for the built-in layer, 0–30 %.
+    pub stick_deadzone: u8,
+    /// Hide the real pad from games with HidHide while translating.
+    pub hide_physical: bool,
+}
+
+/// Partial update sent by the UI; `None` fields are left unchanged.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ControllerSettingsPatch {
+    pub input_device: Option<InputDevice>,
+    pub ds4_backend: Option<Ds4Backend>,
+    pub stick_deadzone: Option<u8>,
+    pub hide_physical: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -49,19 +76,72 @@ async fn read_global_mode(pool: &SqlitePool) -> String {
     }
 }
 
-async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
-    let mode = read_global_mode(pool).await;
-    let ds4windows_path = db::get_setting(pool, SETTING_DS4W_PATH)
+async fn setting(pool: &SqlitePool, key: &str) -> Option<String> {
+    db::get_setting(pool, key)
         .await
         .ok()
         .flatten()
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
+    let mode = read_global_mode(pool).await;
+    let ds4windows_path = setting(pool, SETTING_DS4W_PATH).await;
+    let input_device = setting(pool, SETTING_INPUT_DEVICE)
+        .await
+        .map(|v| InputDevice::parse(&v))
+        .unwrap_or(InputDevice::Auto);
+    let ds4_backend = setting(pool, SETTING_DS4_BACKEND)
+        .await
+        .map(|v| Ds4Backend::parse(&v))
+        .unwrap_or(Ds4Backend::Builtin);
+    let stick_deadzone = setting(pool, SETTING_DEADZONE)
+        .await
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(DEFAULT_DEADZONE_PCT)
+        .min(30);
+    let hide_physical = setting(pool, SETTING_HIDE_PHYSICAL)
+        .await
+        .map(|v| v == "1")
+        .unwrap_or(false);
     ControllerSettings {
         global_enabled: mode != "none",
         global_mode: mode,
         ds4windows_path,
+        input_device,
+        ds4_backend,
+        stick_deadzone,
+        hide_physical,
     }
+}
+
+/// Build the input plan for a game (or the generic plan when `game` is
+/// None) from the saved settings and the pads connected right now. Shared by
+/// the launcher and the UI preview so both always agree.
+pub(crate) async fn build_plan(pool: &SqlitePool, game: Option<&Game>) -> (InputPlan, ControllerSettings) {
+    let settings = read_settings(pool).await;
+    let devices = controller_proxy::enumerate_devices().await;
+    let connected: Vec<ControllerKind> = devices.iter().map(|d| d.kind).collect();
+    let vigem_ok = vigem::status().await.can_create_virtual;
+    let has_key_mappings = match game {
+        Some(g) if g.controller_translation.as_deref() == Some("keymap") => {
+            !db::list_key_mappings(pool, &g.id).await.unwrap_or_default().is_empty()
+        }
+        _ => false,
+    };
+    let plan = input_plan::resolve(&PlanInputs {
+        device: settings.input_device,
+        ds4_backend: settings.ds4_backend,
+        game_override: game.and_then(|g| g.controller_translation.as_deref()),
+        connected: &connected,
+        vigem_ok,
+        ds4windows_configured: settings.ds4windows_path.is_some(),
+        has_key_mappings,
+        hide_physical_pref: settings.hide_physical,
+        hidhide_installed: hidhide::status().installed,
+    });
+    (plan, settings)
 }
 
 // ---------------------------------------------------------------------------
@@ -92,6 +172,53 @@ pub async fn controller_get_settings(
 ) -> Result<ControllerSettings, String> {
     let pool = active.profile_pool().await;
     Ok(read_settings(&pool).await)
+}
+
+/// Update any of the input-device settings in one call.
+#[tauri::command]
+pub async fn controller_update_settings(
+    active: State<'_, ActiveProfile>,
+    patch: ControllerSettingsPatch,
+) -> Result<ControllerSettings, String> {
+    let pool = active.profile_pool().await;
+    let set = |k: &'static str, v: String| {
+        let pool = pool.clone();
+        async move { db::set_setting(&pool, k, &v).await.map_err(|e| e.to_string()) }
+    };
+    if let Some(d) = patch.input_device {
+        set(SETTING_INPUT_DEVICE, d.as_str().to_string()).await?;
+    }
+    if let Some(b) = patch.ds4_backend {
+        set(SETTING_DS4_BACKEND, b.as_str().to_string()).await?;
+    }
+    if let Some(dz) = patch.stick_deadzone {
+        set(SETTING_DEADZONE, dz.min(30).to_string()).await?;
+    }
+    if let Some(h) = patch.hide_physical {
+        set(SETTING_HIDE_PHYSICAL, if h { "1" } else { "0" }.to_string()).await?;
+    }
+    Ok(read_settings(&pool).await)
+}
+
+/// What will happen with controllers when `game_id` is launched now (or the
+/// general plan when `game_id` is None). Used for the "Playing with…"
+/// preview next to Play buttons and in Settings.
+#[tauri::command]
+pub async fn controller_plan(
+    active: State<'_, ActiveProfile>,
+    game_id: Option<String>,
+) -> Result<InputPlan, String> {
+    let pool = active.profile_pool().await;
+    let game = match game_id {
+        Some(id) => db::get_game(&pool, &id).await.map_err(|e| e.to_string())?,
+        None => None,
+    };
+    Ok(build_plan(&pool, game.as_ref()).await.0)
+}
+
+#[tauri::command]
+pub async fn hidhide_status() -> Result<HidHideStatus, String> {
+    Ok(hidhide::status())
 }
 
 #[tauri::command]
@@ -160,6 +287,8 @@ pub async fn controller_set_game_override(
         "always" => Some("always".to_string()),
         "never" => Some("never".to_string()),
         "ds4windows" => Some("ds4windows".to_string()),
+        "keymap" => Some("keymap".to_string()),
+        "dinput" => Some("dinput".to_string()),
         _ => None,
     };
 

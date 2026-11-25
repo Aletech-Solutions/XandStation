@@ -4,6 +4,9 @@ import type {
   AutoFetchResult,
   ControllerOverride,
   ControllerSettings,
+  ControllerSettingsPatch,
+  HidHideStatus,
+  InputPlan,
   CreateEngineProfileRequest,
   CreateUserProfileRequest,
   EngineProfile,
@@ -195,6 +198,14 @@ export const api = {
     /** Set per-game override: 'default' | 'always' | 'never' | 'ds4windows'. */
     setGameOverride: (gameId: string, overrideValue: ControllerOverride): Promise<void> =>
       invoke('controller_set_game_override', { gameId, overrideValue }),
+    /** Update input-device settings (any subset). */
+    updateSettings: (patch: ControllerSettingsPatch): Promise<ControllerSettings> =>
+      invoke('controller_update_settings', { patch }),
+    /** What will happen with controllers when `gameId` is launched now. */
+    plan: (gameId?: string | null): Promise<InputPlan> =>
+      invoke('controller_plan', { gameId: gameId ?? null }),
+    /** Whether HidHide is installed. Never throws. */
+    hidhideStatus: (): Promise<HidHideStatus> => invoke('hidhide_status'),
     /** Launch DS4Windows so the user can configure input mappings. */
     launchDs4Windows: (): Promise<void> => invoke('controller_launch_ds4windows'),
     /** Whether DS4Windows.exe is currently running. */

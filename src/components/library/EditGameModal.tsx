@@ -19,12 +19,53 @@ interface EditGameModalProps {
 
 const PLATFORMS = ['PC', 'PlayStation', 'Xbox', 'Nintendo Switch', 'Other'];
 
+const CONTROLLER_OVERRIDES: { value: ControllerOverride; label: string; hint: string }[] = [
+  {
+    value: 'default',
+    label: 'Auto',
+    hint: 'Follows your input device: Xbox passes through natively, PlayStation becomes a virtual Xbox 360 (or DS4Windows), keyboard gets no translation.',
+  },
+  {
+    value: 'keymap',
+    label: 'Key mapping',
+    hint: 'For keyboard-only games: controller buttons (Xbox or PlayStation) are sent as keyboard keys. Configure the keys below.',
+  },
+  {
+    value: 'always',
+    label: 'Virtual Xbox 360',
+    hint: 'Force the built-in virtual Xbox 360 pad for PlayStation/other pads, even if DS4Windows is your usual choice.',
+  },
+  {
+    value: 'dinput',
+    label: 'Virtual DualShock 4',
+    hint: 'For old DirectInput-only games: an Xbox pad is presented as a DualShock 4 so triggers and buttons map correctly. PlayStation pads pass through.',
+  },
+  {
+    value: 'ds4windows',
+    label: 'DS4Windows',
+    hint: 'Run DS4Windows for this game with a PlayStation pad (closed when the game exits). Tip: enable "Exclusive Mode" in your DS4Windows profile.',
+  },
+  {
+    value: 'never',
+    label: 'Raw input',
+    hint: 'Never translate: the pad reaches the game untouched. Use for anti-cheat titles.',
+  },
+];
+
 export function EditGameModal({ open: isOpen, onClose, game }: EditGameModalProps) {
   const { loadGames } = useLibraryStore();
   const [form, setForm] = useState<UpdateGameRequest>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [ctrlGlobal, setCtrlGlobal] = useState<ControllerSettings>({ global_enabled: true, global_mode: 'proxy', ds4windows_path: null });
+  const [ctrlGlobal, setCtrlGlobal] = useState<ControllerSettings>({
+    global_enabled: true,
+    global_mode: 'proxy',
+    ds4windows_path: null,
+    input_device: 'auto',
+    ds4_backend: 'builtin',
+    stick_deadzone: 8,
+    hide_physical: false,
+  });
   const [showKeyMappingEditor, setShowKeyMappingEditor] = useState(false);
   const [emulatorMode, setEmulatorMode] = useState(false);
   const [romPath, setRomPath] = useState('');
@@ -264,26 +305,20 @@ export function EditGameModal({ open: isOpen, onClose, game }: EditGameModalProp
             <Gamepad2 size={13} className="text-violet-300" />
             <span className="text-xs font-medium text-zinc-200">Controller Compatibility</span>
           </div>
-          <div className="flex gap-1.5 flex-wrap">
-            {(
-              [
-                { value: 'default', label: 'Default' },
-                { value: 'always', label: 'Always proxy' },
-                { value: 'keymap', label: 'Key Mapping' },
-                { value: 'ds4windows', label: 'DS4Windows' },
-                { value: 'never', label: 'Never' },
-              ] as { value: ControllerOverride; label: string }[]
-            ).map(({ value: v, label }) => {
-              const active =
-                (form.controller_translation ?? 'default') === v ||
-                (!form.controller_translation && v === 'default');
+          <p className="text-[11px] text-zinc-500 mb-2">
+            Most games should stay on <span className="text-zinc-300">Auto</span>: they follow the controller you pick in
+            Settings or next to the Play button. Use an override only when a game needs special handling.
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+            {CONTROLLER_OVERRIDES.map(({ value: v, label }) => {
+              const active = (form.controller_translation ?? 'default') === v;
               return (
                 <button
                   key={v}
                   type="button"
                   onClick={() => setField('controller_translation', v === 'default' ? null : v)}
                   className={[
-                    'flex-1 py-1.5 text-xs rounded-lg border transition-colors',
+                    'py-1.5 px-2 text-xs rounded-lg border transition-colors',
                     active
                       ? 'bg-violet-600/80 border-violet-500 text-white'
                       : 'bg-zinc-800 border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600',
@@ -295,18 +330,14 @@ export function EditGameModal({ open: isOpen, onClose, game }: EditGameModalProp
             })}
           </div>
           <p className="text-[11px] text-zinc-500 mt-2">
-            {(form.controller_translation ?? 'default') === 'always'
-              ? 'Always use ViGEm virtual Xbox 360 proxy — even if the global toggle is off.'
-              : (form.controller_translation ?? 'default') === 'keymap'
-                ? 'Map gamepad buttons to keyboard keys — no external software needed. Configure the mapping below.'
-                : (form.controller_translation ?? 'default') === 'ds4windows'
-                  ? 'Launch DS4Windows alongside this game; it will close when the game exits. Tip: Enable "Exclusive Mode" in your DS4Windows profile to prevent games from seeing the real controller.'
-                  : (form.controller_translation ?? 'default') === 'never'
-                    ? 'Never translate — use raw input (for anti-cheat titles).'
-                    : ctrlGlobal.global_enabled
-                      ? 'Inherits global setting: ViGEm proxy ON.'
-                      : 'Inherits global setting: translation OFF.'}
+            {CONTROLLER_OVERRIDES.find((o) => o.value === (form.controller_translation ?? 'default'))?.hint ??
+              CONTROLLER_OVERRIDES[0].hint}
           </p>
+          {ctrlGlobal.input_device === 'keyboard' && (form.controller_translation ?? 'default') !== 'default' && (
+            <p className="text-[11px] text-amber-400 mt-1">
+              Keyboard is selected as your input device, so this override is skipped until you pick a controller.
+            </p>
+          )}
           {(form.controller_translation ?? 'default') === 'keymap' && (
             <Button
               variant="secondary"
