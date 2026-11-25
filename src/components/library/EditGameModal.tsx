@@ -4,6 +4,7 @@ import { FolderOpen, Gamepad2, Keyboard, Monitor } from 'lucide-react';
 import type { ControllerOverride, ControllerSettings, EmulatorProfile, Game, UpdateGameRequest } from '../../types';
 import { api } from '../../api';
 import { useLibraryStore } from '../../store';
+import { useInputStore } from '../../store/input';
 import { Modal } from '../ui/Modal';
 import { Input } from '../ui/Input';
 import { Button } from '../ui/Button';
@@ -136,6 +137,8 @@ export function EditGameModal({ open: isOpen, onClose, game }: EditGameModalProp
         rom_path: emulatorMode ? romPath : '',
       });
       await loadGames();
+      // The game's controller override may have changed: refresh Play-with previews.
+      useInputStore.getState().touch();
       onClose();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
