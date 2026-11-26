@@ -36,13 +36,14 @@ use std::time::{Duration, Instant};
 use std::collections::{HashMap, HashSet};
 
 /// Duration of the launch splash (kept in sync with the frontend store value
-/// of 7 000 ms). Phase-A retries for emulated games keep going past this
+/// of 15 000 ms in `launchGame`). When the splash ends the frontend also calls
+/// `focus_running_game`, so this only has to be roughly right. Phase-A retries for emulated games keep going past this
 /// mark so the emulator window "wins" the moment alwaysOnTop drops.
 #[cfg(windows)]
-const SPLASH_DURATION_MS: u64 = 7_000;
+const SPLASH_DURATION_MS: u64 = 15_000;
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, TRUE, WPARAM};
 #[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -56,7 +57,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
     SetForegroundWindow, ShowWindow, GW_OWNER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOW, WM_CLOSE,
@@ -104,14 +105,14 @@ async fn phase_a_foreground(root_pid: u32, is_emulated: bool) {
         // By polling continuously we guarantee we take the foreground
         // the instant alwaysOnTop drops (~7 s wallclock).
         //
-        // Total polling budget: up to ~12 s (24 × 500 ms) after the
-        // grace period, well past the 7 s splash.
+        // Total polling budget: up to ~20 s (40 × 500 ms) after the
+        // grace period, past the 15 s splash.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         let start = Instant::now();
         let mut game_pid_opt: Option<u32> = None;
 
-        for _ in 0..24 {
+        for _ in 0..40 {
             let pids = descendant_pids(root_pid);
             if pids.is_empty() {
                 return;
@@ -343,12 +344,14 @@ fn find_game_window(pids: &HashSet<u32>) -> Option<(HWND, u32)> {
         pids: &'a HashSet<u32>,
         self_pid: u32,
         found: Option<(HWND, u32)>,
+        best_area: i64,
     }
 
     let mut ctx = Ctx {
         pids,
         self_pid: unsafe { GetCurrentProcessId() },
         found: None,
+        best_area: -1,
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -378,8 +381,19 @@ fn find_game_window(pids: &HashSet<u32>) -> Option<(HWND, u32)> {
             return TRUE;
         }
         if ctx.pids.contains(&pid) {
-            ctx.found = Some((hwnd, pid));
-            return BOOL(0); // stop
+            // Emulators can have several titled windows (main menu, log,
+            // game screen). The game screen is the biggest one, so keep the
+            // largest instead of the first in z-order.
+            let mut r = RECT::default();
+            let area = if GetWindowRect(hwnd, &mut r).is_ok() {
+                ((r.right - r.left) as i64).max(0) * ((r.bottom - r.top) as i64).max(0)
+            } else {
+                0
+            };
+            if area > ctx.best_area {
+                ctx.best_area = area;
+                ctx.found = Some((hwnd, pid));
+            }
         }
         TRUE
     }
@@ -517,6 +531,32 @@ fn force_foreground(hwnd: HWND) {
             let _ = AttachThreadInput(our_thread, target_thread, false);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Public: bring a running game's window to the front
+// ---------------------------------------------------------------------------
+
+/// Bring the game's main window (the largest titled window in its process
+/// tree) to the foreground. Returns whether a window was found and is now
+/// the foreground window. Called by the frontend when the launch splash
+/// ends: XandStation owns the foreground at that moment, so Windows lets it
+/// hand focus over.
+#[cfg(windows)]
+pub fn focus_game(pid: u32) -> bool {
+    let pids = descendant_pids(pid);
+    match find_game_window(&pids) {
+        Some((hwnd, _)) => {
+            force_foreground(hwnd);
+            unsafe { GetForegroundWindow() == hwnd }
+        }
+        None => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn focus_game(_pid: u32) -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------

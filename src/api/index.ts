@@ -82,6 +82,8 @@ export const api = {
       invoke('launch_game', { gameId }),
     stop: (gameId: string): Promise<void> => invoke('stop_game', { gameId }),
     minimize: (gameId: string): Promise<void> => invoke('minimize_game', { gameId }),
+    /** Bring the running game's window to the front; true when it is. */
+    focus: (gameId: string): Promise<boolean> => invoke('focus_running_game', { gameId }),
   },
 
   metadata: {

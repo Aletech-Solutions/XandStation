@@ -23,6 +23,28 @@ function getActiveEngineSubtitle(): string | undefined {
   return ep?.subtitle || ep?.name;
 }
 
+/**
+ * When the launch splash ends, XandStation still owns the foreground. Hand it
+ * to the game's window, retrying for a few seconds because emulators can open
+ * (or switch to fullscreen) a little after the splash. Without this the
+ * emulator stays behind and the user only sees the Now Playing screen.
+ */
+function handOffToGame() {
+  const delays = [0, 400, 1200, 2500, 5000];
+  let i = 0;
+  const attempt = () => {
+    const gameId = useLibraryStore.getState().runningGameId;
+    if (!gameId) return;
+    api.launch
+      .focus(gameId)
+      .then((inFront) => {
+        if (!inFront && ++i < delays.length) setTimeout(attempt, delays[i] - delays[i - 1]);
+      })
+      .catch(() => undefined);
+  };
+  attempt();
+}
+
 export default function App() {
   const { appMode, initEvents, profile, loadProfile, loadEngineProfiles, loadGames, showLaunchSplash } = useLibraryStore();
 
@@ -166,9 +188,10 @@ export default function App() {
       console.error('Failed to enable alwaysOnTop for launch splash', e)
     );
     return () => {
-      win.setAlwaysOnTop(false).catch((e) =>
-        console.error('Failed to disable alwaysOnTop after launch splash', e)
-      );
+      win
+        .setAlwaysOnTop(false)
+        .catch((e) => console.error('Failed to disable alwaysOnTop after launch splash', e))
+        .finally(() => handOffToGame());
     };
   }, [showLaunchSplash]);
 

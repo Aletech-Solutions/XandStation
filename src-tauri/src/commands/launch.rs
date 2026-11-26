@@ -524,6 +524,33 @@ pub async fn stop_game(
         })
 }
 
+/// Bring a running game's window in front of XandStation. Called when the
+/// launch splash ends so an emulator that opened behind the splash doesn't
+/// leave the user looking at the Now Playing screen. Returns whether the
+/// game window is now in front (false while it hasn't opened yet).
+#[tauri::command]
+pub async fn focus_running_game(
+    running: State<'_, RunningProcesses>,
+    game_id: String,
+) -> Result<bool, String> {
+    use crate::services::foreground;
+
+    let Some(info) = running.info_of(&game_id).await else {
+        return Ok(false);
+    };
+    let Some(pid) = info.pid else {
+        return Ok(false);
+    };
+    let ok = foreground::focus_game(pid);
+    diag::info(
+        "launch",
+        if ok { "game window brought to the front" } else { "game window not found or not in front yet" },
+        Some(&game_id),
+        serde_json::json!({ "pid": pid }),
+    );
+    Ok(ok)
+}
+
 /// Minimize all windows belonging to a running game so XandStation can
 /// regain the foreground. The game process stays alive.
 #[tauri::command]

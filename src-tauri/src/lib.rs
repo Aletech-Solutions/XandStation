@@ -186,6 +186,7 @@ pub fn run() {
             commands::launch::launch_game,
             commands::launch::stop_game,
             commands::launch::minimize_game,
+            commands::launch::focus_running_game,
             // Metadata
             commands::metadata::search_metadata,
             commands::metadata::apply_metadata,
