@@ -372,7 +372,18 @@ export function LaunchInputToast() {
           >
             <div className="flex items-center gap-2.5 text-sm font-medium text-zinc-100">
               <Gamepad2 size={18} className="text-emerald-400 shrink-0" />
-              <span>{last.summary}</span>
+              <span className="flex-1">{last.summary}</span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  useInputStore.getState().setDiagOpen(true);
+                  clear(null);
+                }}
+                className="text-[11px] font-normal text-violet-300 hover:text-violet-200 shrink-0"
+              >
+                Details
+              </button>
             </div>
             {(last.setup ?? []).map((n, i) => (
               <div key={`s${i}`} className="flex items-start gap-2 mt-1.5 text-xs text-emerald-300/90">

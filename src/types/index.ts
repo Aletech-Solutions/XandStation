@@ -491,6 +491,17 @@ export interface KeyMappingInput {
   keyboard_key: string;
 }
 
+/** One local diagnostics event (see services/diag.rs). */
+export interface DiagEvent {
+  seq: number;
+  ts: string;
+  category: 'pads' | 'input' | 'plan' | 'layer' | 'emulator' | 'launch' | 'session' | string;
+  level: 'debug' | 'info' | 'warn' | 'error';
+  message: string;
+  game_id?: string;
+  data?: unknown;
+}
+
 export interface ControllerSettings {
   global_enabled: boolean;
   /** Legacy: "proxy" | "none". Superseded by `input_device`. */

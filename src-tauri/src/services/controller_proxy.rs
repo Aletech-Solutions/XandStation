@@ -326,6 +326,80 @@ mod win_impl {
         Client, DS4Report, DualShock4Wired, TargetId, Xbox360Wired, XButtons, XGamepad,
     };
 
+    /// Everything worth knowing about a pad, for diagnostics.
+    pub(super) fn pad_json(gilrs: &Gilrs, id: GamepadId) -> serde_json::Value {
+        let gp = gilrs.gamepad(id);
+        let kind = detect_kind(gp.name(), gp.vendor_id());
+        serde_json::json!({
+            "gilrs_id": format!("{id:?}"),
+            "name": gp.name(),
+            "os_name": gp.os_name(),
+            "kind": kind,
+            "vendor_id": gp.vendor_id().map(|v| format!("{v:04X}")),
+            "product_id": gp.product_id().map(|v| format!("{v:04X}")),
+            "uuid": gp.uuid().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "connected": gp.is_connected(),
+            "power": format!("{:?}", gp.power_info()),
+            "mapping": format!("{:?}", gp.mapping_source()),
+            "force_feedback": gp.is_ff_supported(),
+        })
+    }
+
+    /// Background watcher: logs every pad that appears or disappears, and —
+    /// while the Diagnostics input monitor is on — buttons and stick moves.
+    pub(super) fn run_pad_watcher() {
+        use crate::services::diag;
+        use std::collections::HashMap;
+        let mut gilrs = match Gilrs::new() {
+            Ok(g) => g,
+            Err(e) => {
+                diag::error("pads", format!("gamepad input (gilrs/WGI) failed to start: {e:?}"), None, serde_json::Value::Null);
+                return;
+            }
+        };
+        while gilrs.next_event().is_some() {}
+        let pads: Vec<serde_json::Value> = gilrs.gamepads().map(|(id, _)| pad_json(&gilrs, id)).collect();
+        diag::info("pads", format!("{} controller(s) at startup", pads.len()), None, serde_json::json!({ "pads": pads }));
+
+        let mut buckets: HashMap<(GamepadId, Axis), i8> = HashMap::new();
+        loop {
+            while let Some(ev) = gilrs.next_event() {
+                let name = gilrs.gamepad(ev.id).name().to_string();
+                match ev.event {
+                    EventType::Connected => {
+                        diag::info("pads", format!("connected: {name}"), None, pad_json(&gilrs, ev.id));
+                    }
+                    EventType::Disconnected => {
+                        buckets.retain(|(id, _), _| *id != ev.id);
+                        diag::warn("pads", format!("disconnected: {name}"), None, serde_json::json!({ "gilrs_id": format!("{:?}", ev.id) }));
+                    }
+                    _ if !diag::input_monitor() => {}
+                    EventType::ButtonPressed(b, _) => {
+                        diag::log("input", diag::Level::Debug, format!("{name}: {b:?} pressed"), None, serde_json::Value::Null);
+                    }
+                    EventType::ButtonReleased(b, _) => {
+                        diag::log("input", diag::Level::Debug, format!("{name}: {b:?} released"), None, serde_json::Value::Null);
+                    }
+                    EventType::ButtonChanged(b, v, _) if matches!(b, Button::LeftTrigger2 | Button::RightTrigger2) => {
+                        let key = (ev.id, if b == Button::LeftTrigger2 { Axis::LeftZ } else { Axis::RightZ });
+                        let bucket = diag::axis_bucket(v);
+                        if buckets.insert(key, bucket) != Some(bucket) {
+                            diag::log("input", diag::Level::Debug, format!("{name}: {b:?} {v:.2}"), None, serde_json::Value::Null);
+                        }
+                    }
+                    EventType::AxisChanged(a, v, _) => {
+                        let bucket = diag::axis_bucket(v);
+                        if buckets.insert((ev.id, a), bucket) != Some(bucket) {
+                            diag::log("input", diag::Level::Debug, format!("{name}: {a:?} {v:+.2}"), None, serde_json::Value::Null);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+
     /// Snapshot the list of currently connected gamepads.
     pub(super) async fn do_enumerate() -> Vec<PhysicalController> {
         tokio::task::spawn_blocking(|| {
@@ -498,9 +572,12 @@ mod win_impl {
         opts: ProxyOptions,
         ready: std::sync::mpsc::Sender<ProxyStartReport>,
     ) {
-        let tag = format!("proxy({game_id})");
+        use crate::services::diag;
+        use serde_json::json;
+        let gid = Some(game_id.as_str());
+        let started = std::time::Instant::now();
         let fail = |msg: String| {
-            eprintln!("[xandstation] {tag}: {msg}");
+            diag::error("layer", format!("virtual pad failed: {msg}"), gid, json!({ "target": format!("{:?}", opts.target) }));
             let _ = ready.send(ProxyStartReport { ready: false, source_name: None, error: Some(msg) });
         };
 
@@ -519,10 +596,21 @@ mod win_impl {
         let _ = target.push(&state, opts.deadzone);
 
         let mut bound = pick_pad(&gilrs, opts.source);
-        eprintln!(
-            "[xandstation] {tag}: virtual {:?} ready; source = {:?}",
-            opts.target,
-            bound.as_ref().map(|(_, n)| n.as_str())
+        diag::info(
+            "layer",
+            format!(
+                "virtual {:?} plugged in; reading from {}",
+                opts.target,
+                bound.as_ref().map(|(_, n)| format!("'{n}'")).unwrap_or_else(|| "no pad yet (waiting)".into())
+            ),
+            gid,
+            json!({
+                "target": format!("{:?}", opts.target),
+                "source_family": opts.source,
+                "deadzone": opts.deadzone,
+                "source_pad": bound.as_ref().map(|(id, _)| pad_json(&gilrs, *id)),
+                "ready_ms": started.elapsed().as_millis() as u64,
+            }),
         );
         let _ = ready.send(ProxyStartReport {
             ready: true,
@@ -532,7 +620,15 @@ mod win_impl {
 
         let mut ticks: u32 = 0;
         let mut last_pushed = state;
+        // Session stats, logged when the thread exits.
+        let (mut input_events, mut disconnects, mut rebinds, mut pushes) = (0u64, 0u32, 0u32, 0u64);
+        let mut push_error: Option<String> = None;
+        let mut worst_gap_ms: u128 = 0;
+        let mut last_loop = std::time::Instant::now();
         loop {
+            let gap = last_loop.elapsed().as_millis();
+            worst_gap_ms = worst_gap_ms.max(gap);
+            last_loop = std::time::Instant::now();
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -542,20 +638,27 @@ mod win_impl {
                 match bound_id {
                     Some(id) if ev.id == id => match ev.event {
                         EventType::Disconnected => {
-                            eprintln!("[xandstation] {tag}: physical pad disconnected — holding virtual pad, waiting for reconnect");
+                            disconnects += 1;
+                            diag::warn(
+                                "layer",
+                                "source pad disconnected; virtual pad stays plugged in, waiting for it to come back",
+                                gid,
+                                json!({ "pad": bound.as_ref().map(|(_, n)| n.clone()), "after_s": started.elapsed().as_secs() }),
+                            );
                             state = PadState::default();
                             bound = None;
                         }
-                        EventType::ButtonPressed(b, _) => apply_button(&mut state, b, true, 1.0),
-                        EventType::ButtonReleased(b, _) => apply_button(&mut state, b, false, 0.0),
-                        EventType::ButtonChanged(b, v, _) => apply_button(&mut state, b, v > 0.1, v),
-                        EventType::AxisChanged(a, v, _) => apply_axis(&mut state, a, v),
+                        EventType::ButtonPressed(b, _) => { input_events += 1; apply_button(&mut state, b, true, 1.0) }
+                        EventType::ButtonReleased(b, _) => { input_events += 1; apply_button(&mut state, b, false, 0.0) }
+                        EventType::ButtonChanged(b, v, _) => { input_events += 1; apply_button(&mut state, b, v > 0.1, v) }
+                        EventType::AxisChanged(a, v, _) => { input_events += 1; apply_axis(&mut state, a, v) }
                         _ => {}
                     },
                     None if matches!(ev.event, EventType::Connected) => {
                         bound = pick_pad(&gilrs, opts.source);
-                        if let Some((_, n)) = &bound {
-                            eprintln!("[xandstation] {tag}: bound pad '{n}'");
+                        if let Some((id, n)) = &bound {
+                            rebinds += 1;
+                            diag::info("layer", format!("source pad back: '{n}'"), gid, json!({ "pad": pad_json(&gilrs, *id) }));
                             state = PadState::default();
                         }
                     }
@@ -568,24 +671,47 @@ mod win_impl {
             ticks = ticks.wrapping_add(1);
             if bound.is_none() && ticks % 250 == 0 {
                 bound = pick_pad(&gilrs, opts.source);
-                if let Some((_, n)) = &bound {
-                    eprintln!("[xandstation] {tag}: bound pad '{n}'");
+                if let Some((id, n)) = &bound {
+                    rebinds += 1;
+                    diag::info("layer", format!("source pad found by rescan: '{n}'"), gid, json!({ "pad": pad_json(&gilrs, *id) }));
                 }
             }
 
             // Push on change, and at least every ~100 ms as a keep-alive.
             if state != last_pushed || ticks % 25 == 0 {
                 if let Err(e) = target.push(&state, opts.deadzone) {
-                    eprintln!("[xandstation] {tag}: update failed: {e:?}");
+                    diag::error("layer", format!("virtual pad update failed: {e:?}"), gid, serde_json::Value::Null);
+                    push_error = Some(format!("{e:?}"));
                     break;
                 }
+                pushes += 1;
                 last_pushed = state;
             }
 
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
 
-        eprintln!("[xandstation] {tag}: thread exiting");
+        diag::info(
+            "session",
+            format!(
+                "virtual pad unplugged after {}s ({} input events, {} disconnects, {} reconnects)",
+                started.elapsed().as_secs(),
+                input_events,
+                disconnects,
+                rebinds
+            ),
+            gid,
+            json!({
+                "duration_s": started.elapsed().as_secs(),
+                "input_events": input_events,
+                "disconnects": disconnects,
+                "reconnects": rebinds,
+                "reports_sent": pushes,
+                "worst_loop_gap_ms": worst_gap_ms as u64,
+                "push_error": push_error,
+                "target": format!("{:?}", opts.target),
+            }),
+        );
         // `target` drops here → ViGEmBus unplugs the virtual pad.
     }
 }
@@ -646,6 +772,17 @@ pub async fn enumerate_devices() -> Vec<PhysicalController> {
     }
 }
 
+/// Start the background pad watcher (logs connects/disconnects to the
+/// diagnostics log). Call once at startup.
+pub fn start_pad_watcher() {
+    #[cfg(windows)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("pad-watcher".into())
+            .spawn(win_impl::run_pad_watcher);
+    }
+}
+
 /// Start a translation proxy for `game_id` and wait (up to 5 s) until the
 /// virtual pad is plugged in, plus a short settle so Windows finishes
 /// registering it before the game enumerates input devices.
@@ -689,6 +826,12 @@ pub async fn start_proxy(
 
         if report.ready {
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            crate::services::diag::info(
+                "layer",
+                "virtual pad settled (1.2 s) — game can start",
+                Some(game_id),
+                serde_json::Value::Null,
+            );
         } else {
             stop_proxy(proxies, game_id).await;
         }

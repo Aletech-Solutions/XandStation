@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  DiagEvent,
   AppSettings,
   AutoFetchResult,
   ControllerOverride,
@@ -206,6 +207,13 @@ export const api = {
       invoke('controller_plan', { gameId: gameId ?? null }),
     /** Whether HidHide is installed. Never throws. */
     hidhideStatus: (): Promise<HidHideStatus> => invoke('hidhide_status'),
+    /** Local controller diagnostics (nothing leaves the machine). */
+    diagRecent: (afterSeq?: number | null, limit?: number): Promise<DiagEvent[]> =>
+      invoke('diag_recent', { afterSeq: afterSeq ?? null, limit: limit ?? null }),
+    diagClear: (): Promise<void> => invoke('diag_clear'),
+    diagSetInputMonitor: (on: boolean): Promise<void> => invoke('diag_set_input_monitor', { on }),
+    diagLogDir: (): Promise<string | null> => invoke('diag_log_dir'),
+    diagReport: (): Promise<Record<string, unknown>> => invoke('diag_report'),
     /** Launch DS4Windows so the user can configure input mappings. */
     launchDs4Windows: (): Promise<void> => invoke('controller_launch_ds4windows'),
     /** Whether DS4Windows.exe is currently running. */

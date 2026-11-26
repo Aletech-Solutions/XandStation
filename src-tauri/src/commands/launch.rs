@@ -4,7 +4,8 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::services::active_profile::ActiveProfile;
-use crate::services::{controller_proxy, db, ds4windows, emulator_setup, hidhide, keymap_proxy, launcher};
+use crate::services::{controller_proxy, db, diag, ds4windows, emulator_setup, hidhide, keymap_proxy, launcher};
+use serde_json::json;
 use crate::services::emulator_setup::{PadFamily, PadInfo, SetupOptions};
 use crate::services::input_plan::InputDevice;
 use crate::services::controller_proxy::{ControllerProxies, ProxyOptions, VirtualTarget};
@@ -142,9 +143,11 @@ pub async fn launch_game(
             emulator.install_dir.clone(),
             exe_path.clone(),
         ));
-        eprintln!(
-            "[xandstation] launch: exe='{}' args={:?} cwd={:?}",
-            exe_path, args, working_dir
+        diag::info(
+            "launch",
+            format!("emulator: {} ({})", emulator.name, emulator.definition_id),
+            Some(&game_id),
+            json!({ "exe": exe_path, "args": args, "cwd": working_dir, "rom": rom, "profile": profile.name }),
         );
         Some(EmulatorContext {
             emulator_exe: exe_path,
@@ -160,14 +163,35 @@ pub async fn launch_game(
     // override. Every step is best-effort and never blocks the launch.
     let (plan, ctrl_settings) =
         crate::commands::controller::build_plan(&profile_pool, &master_pool, Some(&game)).await;
-    eprintln!("[xandstation] input plan for '{}': {:?}", game.title, plan);
+    {
+        let pads = controller_proxy::enumerate_devices().await;
+        diag::info(
+            "plan",
+            format!("Play '{}': {}", game.title, plan.title),
+            Some(&game_id),
+            json!({
+                "game": game.title,
+                "emulated": game.emulator_profile_id.as_deref().is_some_and(|s| !s.is_empty()),
+                "selected_device": ctrl_settings.input_device,
+                "per_game_override": game.controller_translation,
+                "ds4_backend": ctrl_settings.ds4_backend,
+                "hide_physical_pref": ctrl_settings.hide_physical,
+                "deadzone_pct": ctrl_settings.stick_deadzone,
+                "pads": pads,
+                "plan": plan,
+            }),
+        );
+        for w in &plan.warnings {
+            diag::warn("plan", w.clone(), Some(&game_id), serde_json::Value::Null);
+        }
+    }
 
     let mut input_notes: Vec<String> = plan.warnings.clone();
     let proxies_clone: ControllerProxies = (*proxies).clone();
     let keymap_proxies_clone: KeymapProxies = (*keymap_proxies).clone();
 
     if plan.stop_ds4windows && ds4windows::is_running().await {
-        eprintln!("[xandstation] ds4windows: closing it so it can't add stray virtual pads");
+        diag::info("layer", "DS4Windows was running: closing it so it can't add stray virtual pads", Some(&game_id), serde_json::Value::Null);
         ds4windows::stop().await;
     }
 
@@ -191,9 +215,15 @@ pub async fn launch_game(
                     SourceFamily::NonXbox => &["VID_054C", "VID_057E"],
                 };
                 match hidhide::hide_for_session(vids).await {
-                    Ok(s) if !s.is_empty() => hide_session = Some(s),
-                    Ok(_) => {}
-                    Err(e) => input_notes.push(format!("Couldn't hide the real controller: {e}.")),
+                    Ok(s) if !s.is_empty() => {
+                        diag::info("layer", "HidHide: real controller hidden", Some(&game_id), json!({ "devices": s.hidden_devices, "cloak_turned_on": s.turned_cloak_on }));
+                        hide_session = Some(s)
+                    }
+                    Ok(_) => diag::info("layer", "HidHide: nothing new to hide", Some(&game_id), serde_json::Value::Null),
+                    Err(e) => {
+                        diag::warn("layer", format!("HidHide failed: {e}"), Some(&game_id), serde_json::Value::Null);
+                        input_notes.push(format!("Couldn't hide the real controller: {e}."))
+                    }
                 }
             }
             let opts = ProxyOptions {
@@ -216,8 +246,14 @@ pub async fn launch_game(
         }
         Layer::Ds4Windows => match ctrl_settings.ds4windows_path.as_deref() {
             Some(path) => match ds4windows::start(path).await {
-                Ok(()) => started_ds4 = true,
-                Err(e) => input_notes.push(format!("DS4Windows didn't start: {e}")),
+                Ok(()) => {
+                    diag::info("layer", "DS4Windows started", Some(&game_id), json!({ "path": path }));
+                    started_ds4 = true
+                }
+                Err(e) => {
+                    diag::warn("layer", format!("DS4Windows didn't start: {e}"), Some(&game_id), serde_json::Value::Null);
+                    input_notes.push(format!("DS4Windows didn't start: {e}"))
+                }
             },
             None => input_notes.push("DS4Windows path isn't set.".to_string()),
         },
@@ -233,8 +269,14 @@ pub async fn launch_game(
             )
             .await
             {
-                Ok(()) => started_keymap = true,
-                Err(e) => input_notes.push(format!("Key mapping didn't start: {e}")),
+                Ok(()) => {
+                    diag::info("layer", "key mapping started", Some(&game_id), serde_json::Value::Null);
+                    started_keymap = true
+                }
+                Err(e) => {
+                    diag::warn("layer", format!("key mapping didn't start: {e}"), Some(&game_id), serde_json::Value::Null);
+                    input_notes.push(format!("Key mapping didn't start: {e}"))
+                }
             }
         }
     }
@@ -244,7 +286,7 @@ pub async fn launch_game(
     let mut emulator_done: Vec<String> = vec![];
     if let (Some((def_id, install_dir, exe)), Some(ctx)) = (emu_target, emulator_ctx.as_mut()) {
         if ctrl_settings.emulator_fullscreen && emulator_setup::ensure_fullscreen_args(&def_id, &mut ctx.args) {
-            eprintln!("[xandstation] emulator: added fullscreen flag → {:?}", ctx.args);
+            diag::info("emulator", "added the fullscreen flag", Some(&game_id), json!({ "args": ctx.args }));
         }
         let opts = SetupOptions {
             controllers: ctrl_settings.emulator_controllers,
@@ -256,12 +298,14 @@ pub async fn launch_game(
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             if process_running(&exe_name).await {
+                diag::warn("emulator", format!("{exe_name} already running; settings left alone"), Some(&game_id), serde_json::Value::Null);
                 input_notes.push(format!(
                     "{} is already open, so its settings weren't changed. Close it and press Play again.",
                     emulator_setup::display_name(&def_id)
                 ));
             } else {
                 let pad = pad_for_emulator(&plan).await;
+                let pad_dbg = format!("{pad:?}");
                 let snap_dir = app
                     .path()
                     .app_data_dir()
@@ -280,11 +324,27 @@ pub async fn launch_game(
                 })
                 .await
                 .unwrap_or_default();
-                eprintln!("[xandstation] emulator setup: {report:?}");
+                diag::log(
+                    "emulator",
+                    if report.notes.is_empty() { diag::Level::Info } else { diag::Level::Warn },
+                    if report.done.is_empty() && report.notes.is_empty() {
+                        "emulator already set up — nothing changed".to_string()
+                    } else {
+                        format!("emulator setup: {}", report.done.iter().chain(&report.notes).cloned().collect::<Vec<_>>().join(" · "))
+                    },
+                    Some(&game_id),
+                    json!({ "pad": pad_dbg, "done": report.done, "notes": report.notes }),
+                );
                 emulator_done = report.done;
                 input_notes.extend(report.notes);
             }
         }
+    }
+
+    if let Some(ctx) = emulator_ctx.as_ref() {
+        diag::info("launch", "starting emulator", Some(&game_id), json!({ "exe": ctx.emulator_exe, "args": ctx.args }));
+    } else {
+        diag::info("launch", "starting game", Some(&game_id), json!({ "exe": game.executable_path, "args": game.launch_arguments }));
     }
 
     let input_summary = plan.title.clone();
@@ -310,6 +370,12 @@ pub async fn launch_game(
             let keymap_proxies_exit = keymap_proxies_bg;
             let hide_session = hide_session_for_exit;
             async move {
+                diag::info(
+                    "session",
+                    format!("game exited after {}s; tearing down the controller layer", result.history.ended_at.map(|e| (e - result.history.started_at).num_seconds()).unwrap_or(0)),
+                    Some(&gid),
+                    json!({ "exit_code": result.history.exit_code, "success": result.success, "error": result.history.error_message }),
+                );
                 if started_proxy {
                     controller_proxy::stop_proxy(&proxies_exit, &gid).await;
                 }
@@ -351,6 +417,7 @@ pub async fn launch_game(
     {
         Ok(s) => s,
         Err(e) => {
+            diag::error("launch", format!("game failed to start: {e:#}"), Some(&game_id), serde_json::Value::Null);
             // The game never started: undo the controller layer now.
             if started_proxy {
                 controller_proxy::stop_proxy(&proxies, &game_id).await;

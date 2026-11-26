@@ -18,6 +18,9 @@ interface InputState {
   /** Bumped on every change so plan previews refetch. */
   revision: number;
   lastLaunch: LaunchInputInfo | null;
+  /** Controller diagnostics panel open. */
+  diagOpen: boolean;
+  setDiagOpen: (open: boolean) => void;
 
   load: () => Promise<void>;
   setDevice: (device: InputDevice) => Promise<void>;
@@ -31,6 +34,8 @@ export const useInputStore = create<InputState>((set, get) => ({
   settings: null,
   revision: 0,
   lastLaunch: null,
+  diagOpen: false,
+  setDiagOpen: (diagOpen) => set({ diagOpen }),
 
   load: async () => {
     try {

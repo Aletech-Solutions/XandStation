@@ -29,6 +29,25 @@ pub fn run() {
 
             app.manage(services::launcher::RunningProcesses::new());
 
+            // Local controller diagnostics: ring buffer + daily JSONL + live UI event.
+            {
+                use tauri::Emitter;
+                let handle = app.handle().clone();
+                services::diag::init(
+                    Some(app_dir.join("logs")),
+                    Some(Box::new(move |e| {
+                        let _ = handle.emit("diag-event", e);
+                    })),
+                );
+                services::diag::info(
+                    "launch",
+                    format!("XandStation {} started", app.package_info().version),
+                    None,
+                    serde_json::Value::Null,
+                );
+                services::controller_proxy::start_pad_watcher();
+            }
+
             app.manage(services::controller_proxy::ControllerProxies::new());
             app.manage(services::keymap_proxy::KeymapProxies::new());
 
@@ -208,6 +227,11 @@ pub fn run() {
             commands::controller::controller_update_settings,
             commands::controller::controller_plan,
             commands::controller::hidhide_status,
+            commands::controller::diag_recent,
+            commands::controller::diag_clear,
+            commands::controller::diag_set_input_monitor,
+            commands::controller::diag_log_dir,
+            commands::controller::diag_report,
             commands::controller::controller_set_ds4windows_path,
             commands::controller::controller_set_game_override,
             commands::controller::controller_launch_ds4windows,

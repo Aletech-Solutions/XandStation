@@ -1,6 +1,7 @@
 pub mod active_profile;
 pub mod controller_proxy;
 pub mod db;
+pub mod diag;
 pub mod ds4windows;
 pub mod emulator_definitions;
 pub mod emulator_setup;

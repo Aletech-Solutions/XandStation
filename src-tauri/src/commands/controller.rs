@@ -462,3 +462,60 @@ pub async fn key_mapping_delete(
         .await
         .map_err(|e| e.to_string())
 }
+
+// ---------------------------------------------------------------------------
+// Diagnostics (local only — see services::diag)
+// ---------------------------------------------------------------------------
+
+use crate::services::diag::{self, DiagEvent};
+
+/// Recent diagnostics events, oldest first. `after_seq` = only newer ones.
+#[tauri::command]
+pub async fn diag_recent(after_seq: Option<u64>, limit: Option<usize>) -> Result<Vec<DiagEvent>, String> {
+    Ok(diag::recent(after_seq, limit.unwrap_or(500).min(diag::RING_CAP)))
+}
+
+#[tauri::command]
+pub async fn diag_clear() -> Result<(), String> {
+    diag::clear();
+    Ok(())
+}
+
+/// Log every button press / stick move while the Diagnostics panel is open.
+#[tauri::command]
+pub async fn diag_set_input_monitor(on: bool) -> Result<(), String> {
+    diag::set_input_monitor(on);
+    diag::info("input", if on { "input monitor on" } else { "input monitor off" }, None, serde_json::Value::Null);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn diag_log_dir() -> Result<Option<String>, String> {
+    Ok(diag::log_dir().map(|p| p.to_string_lossy().to_string()))
+}
+
+/// A full snapshot of the controller setup right now, for "Copy report".
+#[tauri::command]
+pub async fn diag_report(
+    active: State<'_, ActiveProfile>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    let pool = active.profile_pool().await;
+    let (plan, settings) = build_plan(&pool, active.master(), None).await;
+    let pads = controller_proxy::enumerate_devices().await;
+    let report = serde_json::json!({
+        "app_version": app.package_info().version.to_string(),
+        "os": std::env::consts::OS,
+        "time": chrono::Local::now().to_rfc3339(),
+        "settings": settings,
+        "pads": pads,
+        "vigem": vigem::status().await,
+        "hidhide": hidhide::status(),
+        "ds4windows_running": ds4windows::is_running().await,
+        "plan_without_game": plan,
+        "log_dir": diag::log_dir(),
+        "recent_events": diag::recent(None, 200),
+    });
+    diag::info("pads", format!("report taken: {} controller(s) connected", pads.len()), None, serde_json::json!({ "pads": pads }));
+    Ok(report)
+}

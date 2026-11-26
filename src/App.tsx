@@ -12,6 +12,7 @@ import { applyTheme, loadTheme } from './hooks/useTheme';
 import { quitApp } from './lib/quitApp';
 import { api } from './api';
 import { LaunchInputToast } from './components/controller/InputDevice';
+import { DiagnosticsPanel } from './components/controller/DiagnosticsPanel';
 
 const SPLASH_KEY = 'xandstation:splash_seen';
 
@@ -214,6 +215,8 @@ export default function App() {
 
       {/* What the controller layer did on the last launch */}
       <LaunchInputToast />
+      {/* Controller diagnostics (Ctrl+Shift+D) */}
+      <DiagnosticsPanel />
     </>
   );
 }

@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Video,
   Gamepad2,
+  Activity,
   Wifi,
   WifiOff,
   FolderOpen,
@@ -21,7 +22,6 @@ import {
   ImageIcon,
   Images,
   LayoutGrid,
-  Activity,
   HardDrive,
   RotateCcw,
 } from 'lucide-react';
@@ -792,6 +792,14 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
             Pick what you play with. Every time you press Play, XandStation sets up the matching
             compatibility layer. You can also switch it next to any Play button.
           </p>
+          <button
+            type="button"
+            onClick={() => useInputStore.getState().setDiagOpen(true)}
+            className="mb-3 flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-violet-500/60 hover:text-white"
+          >
+            <Activity size={13} className="text-violet-300" /> Diagnostics
+            <span className="text-zinc-500">· see what was detected and what happened on Play (Ctrl+Shift+D)</span>
+          </button>
 
           <InputDeviceCards />
 
