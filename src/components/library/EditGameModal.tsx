@@ -66,6 +66,8 @@ export function EditGameModal({ open: isOpen, onClose, game }: EditGameModalProp
     ds4_backend: 'builtin',
     stick_deadzone: 8,
     hide_physical: false,
+    emulator_controllers: true,
+    emulator_fullscreen: true,
   });
   const [showKeyMappingEditor, setShowKeyMappingEditor] = useState(false);
   const [emulatorMode, setEmulatorMode] = useState(false);

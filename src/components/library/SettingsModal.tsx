@@ -89,6 +89,8 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
     ds4_backend: 'builtin',
     stick_deadzone: 8,
     hide_physical: false,
+    emulator_controllers: true,
+    emulator_fullscreen: true,
   });
   const [devices, setDevices] = useState<PhysicalController[]>([]);
   const [refreshingDevices, setRefreshingDevices] = useState(false);
@@ -984,6 +986,50 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
             <div className="border border-zinc-800 rounded-xl p-3 mb-3 bg-zinc-900/40 text-[11px] text-zinc-400">
               Games launch with no controller translation, and DS4Windows is closed so no virtual pad sends stray input.
               Per-game controller options are ignored while Keyboard is selected.
+            </div>
+          )}
+
+          {/* Emulators: automatic controller setup + fullscreen */}
+          {inputSettings && (
+            <div className="border border-zinc-800 rounded-xl p-3 mb-4 bg-zinc-900/40">
+              <p className="text-xs font-semibold text-zinc-200 flex items-center gap-2 mb-1">
+                <Gamepad2 size={15} className="text-violet-400" /> Emulators
+              </p>
+              <p className="text-[11px] text-zinc-500 mb-2.5">
+                PCSX2, RPCS3, Xenia, Cemu, Ryujinx and DuckStation read Xbox and PlayStation pads themselves, so no virtual
+                pad is used for them.
+              </p>
+              <label className="flex items-start gap-3 cursor-pointer select-none mb-2.5">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 accent-violet-500"
+                  checked={inputSettings.emulator_controllers}
+                  onChange={(e) => patchInput({ emulator_controllers: e.target.checked })}
+                />
+                <span>
+                  <span className="text-xs text-zinc-200">Set up controllers automatically</span>
+                  <span className="block text-[10px] text-zinc-500 mt-0.5">
+                    Before an emulated game starts, the emulator&apos;s player 1 is switched to what you picked (keyboard, Xbox or
+                    PlayStation). Tweaks you make inside the emulator are remembered for each controller type, and each settings
+                    file is backed up once as <span className="font-mono">.xandstation-backup</span>.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 accent-violet-500"
+                  checked={inputSettings.emulator_fullscreen}
+                  onChange={(e) => patchInput({ emulator_fullscreen: e.target.checked })}
+                />
+                <span>
+                  <span className="text-xs text-zinc-200">Always start emulated games fullscreen</span>
+                  <span className="block text-[10px] text-zinc-500 mt-0.5">
+                    Turns on the emulator&apos;s own &quot;start fullscreen&quot; setting and adds its fullscreen flag, even for
+                    windowed emulator profiles.
+                  </span>
+                </span>
+              </label>
             </div>
           )}
 

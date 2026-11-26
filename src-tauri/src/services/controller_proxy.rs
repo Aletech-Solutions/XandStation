@@ -46,6 +46,11 @@ pub struct PhysicalController {
     pub kind: ControllerKind,
     /// True when this pad already speaks XInput natively (Xbox family).
     pub native_xinput: bool,
+    /// USB vendor / product id when the OS reports them.
+    #[serde(default)]
+    pub vendor_id: Option<u16>,
+    #[serde(default)]
+    pub product_id: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +347,8 @@ mod win_impl {
                         name: gp.name().to_string(),
                         native_xinput: kind == ControllerKind::Xbox,
                         kind,
+                        vendor_id: gp.vendor_id(),
+                        product_id: gp.product_id(),
                     }
                 })
                 .collect()

@@ -179,6 +179,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
           gameId,
           summary: result.input_summary,
           notes: result.input_notes ?? [],
+          setup: result.emulator_setup ?? [],
           at: Date.now(),
         });
       }

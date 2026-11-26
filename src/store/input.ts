@@ -7,6 +7,8 @@ export interface LaunchInputInfo {
   gameId: string;
   summary: string;
   notes: string[];
+  /** Emulator settings XandStation changed for this launch. */
+  setup?: string[];
   at: number;
 }
 

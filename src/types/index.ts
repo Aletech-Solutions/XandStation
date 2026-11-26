@@ -316,6 +316,8 @@ export interface LaunchGameResponse {
   input_summary?: string | null;
   /** Controller-layer problems (the game still launched). */
   input_notes?: string[];
+  /** What XandStation changed in the emulator, e.g. "PCSX2: player 1 → PlayStation controller". */
+  emulator_setup?: string[];
   exit_code?: number;
   error_message?: string;
   pre_script_log?: string;
@@ -425,6 +427,8 @@ export interface PhysicalController {
   kind: ControllerKind;
   /** True = Xbox-family, already XInput-native. False = needs translation. */
   native_xinput: boolean;
+  vendor_id?: number | null;
+  product_id?: number | null;
 }
 
 /** Per-game controller override value.
@@ -468,6 +472,8 @@ export interface ControllerSettingsPatch {
   ds4_backend?: Ds4Backend;
   stick_deadzone?: number;
   hide_physical?: boolean;
+  emulator_controllers?: boolean;
+  emulator_fullscreen?: boolean;
 }
 
 export interface KeyMapping {
@@ -496,6 +502,10 @@ export interface ControllerSettings {
   stick_deadzone: number;
   /** Hide the real pad from games with HidHide while translating. */
   hide_physical: boolean;
+  /** Point supported emulators' player 1 at the chosen device before launch. */
+  emulator_controllers: boolean;
+  /** Start every emulated game fullscreen. */
+  emulator_fullscreen: boolean;
 }
 
 export interface AppSettings {

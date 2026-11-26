@@ -120,6 +120,10 @@ pub struct PlanInputs<'a> {
     pub hide_physical_pref: bool,
     /// HidHide is installed.
     pub hidhide_installed: bool,
+    /// Set when the game runs in an emulator XandStation configures itself
+    /// (PCSX2, RPCS3, Xenia, …): its display name. Such emulators read Xbox
+    /// and PlayStation pads natively, so no virtual pad is needed.
+    pub emulator: Option<&'a str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +238,26 @@ fn ds4windows_draft() -> Draft {
     }
 }
 
+/// An emulator XandStation configures: it reads the pad itself, we only
+/// point its player 1 at the chosen device before launch.
+fn emulator_native(device: InputDevice, emu: &str) -> Draft {
+    let (title, detail) = match device {
+        InputDevice::Keyboard => (
+            format!("Keyboard & mouse · {emu} keyboard controls"),
+            format!("{emu}'s player 1 is switched to keyboard controls before the game starts."),
+        ),
+        InputDevice::Xbox => (
+            format!("Xbox controller · {emu} set up for it"),
+            format!("{emu}'s player 1 is pointed at your Xbox pad before the game starts. DS4Windows is closed so the pad isn't seen twice."),
+        ),
+        _ => (
+            format!("PlayStation controller · {emu} reads it directly"),
+            format!("{emu} talks to the DualShock/DualSense itself (buttons, rumble, PlayStation layout); its player 1 is pointed at it before the game starts. DS4Windows is closed so the pad isn't seen twice."),
+        ),
+    };
+    Draft { layer: Layer::Native, title, detail, warnings: vec![] }
+}
+
 /// The built-in PlayStation path, falling back gracefully when ViGEmBus is
 /// missing.
 fn playstation_builtin(i: &PlanInputs) -> Draft {
@@ -283,7 +307,10 @@ pub fn resolve(i: &PlanInputs) -> InputPlan {
     let mut draft = match (ov, device) {
         // Keyboard wins over every override: there is no pad to translate.
         (_, InputDevice::Keyboard) => {
-            let mut d = native(InputDevice::Keyboard);
+            let mut d = match i.emulator {
+                Some(emu) => emulator_native(InputDevice::Keyboard, emu),
+                None => native(InputDevice::Keyboard),
+            };
             if matches!(ov, Some("keymap")) {
                 d.detail = "Keyboard selected, so this game's controller→key mapping is not started."
                     .to_string();
@@ -360,6 +387,9 @@ pub fn resolve(i: &PlanInputs) -> InputPlan {
             d
         }
 
+        // Emulators we set up read every pad natively: no translation layer.
+        (_, dev) if i.emulator.is_some() => emulator_native(dev, i.emulator.unwrap_or_default()),
+
         // Default: follow the device.
         (_, InputDevice::Xbox) => native(InputDevice::Xbox),
         (_, _) => match i.ds4_backend {
@@ -428,7 +458,78 @@ mod tests {
             has_key_mappings: false,
             hide_physical_pref: false,
             hidhide_installed: false,
+            emulator: None,
         }
+    }
+
+    fn emu<'a>(device: InputDevice, connected: &'a [ControllerKind]) -> PlanInputs<'a> {
+        PlanInputs { emulator: Some("PCSX2"), ..inputs(device, connected) }
+    }
+
+    // --- emulated games, with mocked pads ------------------------------------
+
+    #[test]
+    fn emulator_playstation_pad_needs_no_virtual_xbox() {
+        for pads in [&[K::Ds4][..], &[K::Ds5], &[K::Ds4, K::Xbox]] {
+            let p = resolve(&emu(InputDevice::Playstation, pads));
+            assert_eq!(p.layer, Layer::Native, "{pads:?}");
+            assert!(p.stop_ds4windows, "DS4Windows would add a second pad");
+            assert!(!p.hide_physical);
+            assert!(p.title.contains("PCSX2"), "{}", p.title);
+            assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        }
+    }
+
+    #[test]
+    fn emulator_playstation_ignores_ds4windows_backend() {
+        let mut i = emu(InputDevice::Playstation, &[K::Ds4]);
+        i.ds4_backend = Ds4Backend::Ds4windows;
+        assert_eq!(resolve(&i).layer, Layer::Native);
+    }
+
+    #[test]
+    fn emulator_xbox_and_keyboard_are_native() {
+        let x = resolve(&emu(InputDevice::Xbox, &[K::Xbox]));
+        assert_eq!((x.layer, x.source), (Layer::Native, SourceFamily::Xbox));
+        assert!(x.title.starts_with("Xbox controller · PCSX2"));
+        let k = resolve(&emu(InputDevice::Keyboard, &[K::Ds4, K::Xbox]));
+        assert_eq!(k.layer, Layer::Native);
+        assert!(k.title.contains("keyboard controls"));
+    }
+
+    #[test]
+    fn emulator_auto_detects_from_mocked_pads() {
+        let cases: [(&[ControllerKind], InputDevice); 5] = [
+            (&[K::Xbox], InputDevice::Xbox),
+            (&[K::Ds4], InputDevice::Playstation),
+            (&[K::Xbox, K::Ds5], InputDevice::Playstation),
+            (&[K::Switch], InputDevice::Playstation),
+            (&[], InputDevice::Keyboard),
+        ];
+        for (pads, want) in cases {
+            let p = resolve(&emu(InputDevice::Auto, pads));
+            assert_eq!(p.device, want, "{pads:?}");
+            assert_eq!(p.layer, Layer::Native, "{pads:?}");
+            assert!(p.auto_detected && p.title.starts_with("Auto · "));
+        }
+    }
+
+    #[test]
+    fn emulator_warns_when_the_chosen_pad_is_missing() {
+        let p = resolve(&emu(InputDevice::Xbox, &[K::Ds4]));
+        assert_eq!(p.warnings.len(), 1);
+        assert!(p.warnings[0].contains("xbox controller"));
+    }
+
+    #[test]
+    fn emulator_per_game_override_still_wins() {
+        let mut i = emu(InputDevice::Playstation, &[K::Ds4]);
+        i.game_override = Some("always");
+        assert_eq!(resolve(&i).layer, Layer::VirtualXbox);
+        i.game_override = Some("never");
+        assert_eq!(resolve(&i).layer, Layer::Native);
+        i.game_override = Some("default");
+        assert!(resolve(&i).title.contains("PCSX2"));
     }
 
     #[test]

@@ -374,6 +374,12 @@ export function LaunchInputToast() {
               <Gamepad2 size={18} className="text-emerald-400 shrink-0" />
               <span>{last.summary}</span>
             </div>
+            {(last.setup ?? []).map((n, i) => (
+              <div key={`s${i}`} className="flex items-start gap-2 mt-1.5 text-xs text-emerald-300/90">
+                <Check size={13} className="shrink-0 mt-0.5" />
+                <span>{n}</span>
+              </div>
+            ))}
             {last.notes.map((n, i) => (
               <div key={i} className="flex items-start gap-2 mt-1.5 text-xs text-amber-300">
                 <AlertTriangle size={13} className="shrink-0 mt-0.5" />

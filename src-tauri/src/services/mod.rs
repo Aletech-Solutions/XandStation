@@ -3,6 +3,7 @@ pub mod controller_proxy;
 pub mod db;
 pub mod ds4windows;
 pub mod emulator_definitions;
+pub mod emulator_setup;
 pub mod foreground;
 pub mod hidhide;
 pub mod game_metadata;

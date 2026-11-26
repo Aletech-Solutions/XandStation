@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::services::active_profile::ActiveProfile;
-use crate::services::{controller_proxy, db, ds4windows, hidhide, keymap_proxy, launcher};
+use crate::services::{controller_proxy, db, ds4windows, emulator_setup, hidhide, keymap_proxy, launcher};
+use crate::services::emulator_setup::{PadFamily, PadInfo, SetupOptions};
+use crate::services::input_plan::InputDevice;
 use crate::services::controller_proxy::{ControllerProxies, ProxyOptions, VirtualTarget};
 use crate::services::input_plan::{Layer, SourceFamily};
 use crate::services::emulator_definitions::Registry;
@@ -23,6 +25,10 @@ pub struct LaunchGameResponse {
     /// Problems with the controller layer (the game still launched).
     #[serde(default)]
     pub input_notes: Vec<String>,
+    /// What XandStation changed in the emulator's settings, e.g.
+    /// "PCSX2: player 1 → PlayStation controller".
+    #[serde(default)]
+    pub emulator_setup: Vec<String>,
 }
 
 /// Payload emitted to the frontend when a game exits.
@@ -53,6 +59,7 @@ pub async fn launch_game(
             error_message: Some("Game is already running.".to_string()),
             input_summary: None,
             input_notes: vec![],
+            emulator_setup: vec![],
         });
     }
 
@@ -68,8 +75,11 @@ pub async fn launch_game(
         .await
         .map_err(|e| e.to_string())?;
 
+    // (definition id, install dir, exe) of the emulator, for auto-setup.
+    let mut emu_target: Option<(String, String, String)> = None;
+
     // Resolve emulator context if this is an emulated game (emulators live in master).
-    let emulator_ctx = if let Some(ref profile_id) = game.emulator_profile_id {
+    let mut emulator_ctx = if let Some(ref profile_id) = game.emulator_profile_id {
         let profile = db::get_emulator_profile(&master_pool, profile_id)
             .await
             .map_err(|e| e.to_string())?
@@ -127,6 +137,11 @@ pub async fn launch_game(
             )
         });
 
+        emu_target = Some((
+            emulator.definition_id.clone(),
+            emulator.install_dir.clone(),
+            exe_path.clone(),
+        ));
         eprintln!(
             "[xandstation] launch: exe='{}' args={:?} cwd={:?}",
             exe_path, args, working_dir
@@ -144,7 +159,7 @@ pub async fn launch_game(
     // user selected (keyboard / Xbox / PlayStation / auto) plus any per-game
     // override. Every step is best-effort and never blocks the launch.
     let (plan, ctrl_settings) =
-        crate::commands::controller::build_plan(&profile_pool, Some(&game)).await;
+        crate::commands::controller::build_plan(&profile_pool, &master_pool, Some(&game)).await;
     eprintln!("[xandstation] input plan for '{}': {:?}", game.title, plan);
 
     let mut input_notes: Vec<String> = plan.warnings.clone();
@@ -220,6 +235,54 @@ pub async fn launch_game(
             {
                 Ok(()) => started_keymap = true,
                 Err(e) => input_notes.push(format!("Key mapping didn't start: {e}")),
+            }
+        }
+    }
+
+    // Emulated game: point the emulator's player 1 at the device and make it
+    // start fullscreen. Best-effort; never blocks the launch.
+    let mut emulator_done: Vec<String> = vec![];
+    if let (Some((def_id, install_dir, exe)), Some(ctx)) = (emu_target, emulator_ctx.as_mut()) {
+        if ctrl_settings.emulator_fullscreen && emulator_setup::ensure_fullscreen_args(&def_id, &mut ctx.args) {
+            eprintln!("[xandstation] emulator: added fullscreen flag → {:?}", ctx.args);
+        }
+        let opts = SetupOptions {
+            controllers: ctrl_settings.emulator_controllers,
+            fullscreen: ctrl_settings.emulator_fullscreen,
+        };
+        if emulator_setup::supports(&def_id) && (opts.controllers || opts.fullscreen) {
+            let exe_name = Path::new(&exe)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if process_running(&exe_name).await {
+                input_notes.push(format!(
+                    "{} is already open, so its settings weren't changed. Close it and press Play again.",
+                    emulator_setup::display_name(&def_id)
+                ));
+            } else {
+                let pad = pad_for_emulator(&plan).await;
+                let snap_dir = app
+                    .path()
+                    .app_data_dir()
+                    .map(|d| d.join("emulator-input"))
+                    .unwrap_or_else(|_| std::env::temp_dir().join("xandstation-emulator-input"));
+                let report = tokio::task::spawn_blocking(move || {
+                    emulator_setup::prepare(
+                        &def_id,
+                        Path::new(&install_dir),
+                        Path::new(&exe),
+                        &pad,
+                        opts,
+                        &emulator_setup::Locations::system(),
+                        &snap_dir,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                eprintln!("[xandstation] emulator setup: {report:?}");
+                emulator_done = report.done;
+                input_notes.extend(report.notes);
             }
         }
     }
@@ -316,7 +379,55 @@ pub async fn launch_game(
         error_message: None,
         input_summary: Some(input_summary),
         input_notes,
+        emulator_setup: emulator_done,
     })
+}
+
+/// Which pad the emulator should be set up for, given the controller plan:
+/// a virtual Xbox 360 / DS4 layer means the emulator sees that virtual pad.
+async fn pad_for_emulator(plan: &crate::services::input_plan::InputPlan) -> PadInfo {
+    match plan.layer {
+        Layer::VirtualXbox | Layer::Ds4Windows => PadInfo::new(PadFamily::Xbox, Some(0x045E), Some(0x028E)),
+        Layer::VirtualDs4 => PadInfo::new(PadFamily::Playstation, Some(0x054C), Some(0x05C4)),
+        Layer::Keymap => PadInfo::keyboard(),
+        Layer::Native => {
+            let family = match plan.device {
+                InputDevice::Xbox => PadFamily::Xbox,
+                InputDevice::Playstation => PadFamily::Playstation,
+                _ => return PadInfo::keyboard(),
+            };
+            let pads = controller_proxy::enumerate_devices().await;
+            let hit = pads.iter().find(|p| match family {
+                PadFamily::Xbox => p.kind == controller_proxy::ControllerKind::Xbox,
+                _ => p.kind != controller_proxy::ControllerKind::Xbox,
+            });
+            PadInfo::new(family, hit.and_then(|p| p.vendor_id), hit.and_then(|p| p.product_id))
+        }
+    }
+}
+
+/// True when a process with this image name (e.g. "pcsx2-qt.exe") is running.
+#[cfg(windows)]
+async fn process_running(image: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    if image.is_empty() {
+        return false;
+    }
+    let mut cmd = tokio::process::Command::new("tasklist");
+    cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH", "/FO", "CSV"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    match cmd.output().await {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).to_lowercase().contains(&image.to_lowercase()),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+async fn process_running(_image: &str) -> bool {
+    false
 }
 
 /// Force-stop a running game by killing its registered process tree.

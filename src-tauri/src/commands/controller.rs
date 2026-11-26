@@ -5,7 +5,7 @@ use tauri::{AppHandle, State};
 use crate::domain::game::Game;
 use crate::domain::key_mapping::{KeyMapping, KeyMappingInput};
 use crate::services::active_profile::ActiveProfile;
-use crate::services::{controller_proxy, db, ds4windows, hidhide, vigem};
+use crate::services::{controller_proxy, db, ds4windows, emulator_setup, hidhide, vigem};
 use crate::services::controller_proxy::{ControllerKind, PhysicalController};
 use crate::services::hidhide::HidHideStatus;
 use crate::services::input_plan::{self, Ds4Backend, InputDevice, InputPlan, PlanInputs};
@@ -18,6 +18,8 @@ const SETTING_INPUT_DEVICE: &str = "controller.input_device";
 const SETTING_DS4_BACKEND: &str = "controller.ds4_backend";
 const SETTING_DEADZONE: &str = "controller.stick_deadzone";
 const SETTING_HIDE_PHYSICAL: &str = "controller.hide_physical";
+const SETTING_EMU_CONTROLLERS: &str = "emulators.auto_controllers";
+const SETTING_EMU_FULLSCREEN: &str = "emulators.fullscreen";
 
 /// Default radial stick deadzone, percent.
 pub const DEFAULT_DEADZONE_PCT: u8 = 8;
@@ -39,6 +41,10 @@ pub struct ControllerSettings {
     pub stick_deadzone: u8,
     /// Hide the real pad from games with HidHide while translating.
     pub hide_physical: bool,
+    /// Point supported emulators' player 1 at the chosen device before launch.
+    pub emulator_controllers: bool,
+    /// Start every emulated game fullscreen.
+    pub emulator_fullscreen: bool,
 }
 
 /// Partial update sent by the UI; `None` fields are left unchanged.
@@ -48,6 +54,8 @@ pub struct ControllerSettingsPatch {
     pub ds4_backend: Option<Ds4Backend>,
     pub stick_deadzone: Option<u8>,
     pub hide_physical: Option<bool>,
+    pub emulator_controllers: Option<bool>,
+    pub emulator_fullscreen: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +113,9 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
         .await
         .map(|v| v == "1")
         .unwrap_or(false);
+    let flag = |v: Option<String>| v.map(|v| v != "0").unwrap_or(true);
+    let emulator_controllers = flag(setting(pool, SETTING_EMU_CONTROLLERS).await);
+    let emulator_fullscreen = flag(setting(pool, SETTING_EMU_FULLSCREEN).await);
     ControllerSettings {
         global_enabled: mode != "none",
         global_mode: mode,
@@ -113,14 +124,36 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
         ds4_backend,
         stick_deadzone,
         hide_physical,
+        emulator_controllers,
+        emulator_fullscreen,
     }
 }
 
 /// Build the input plan for a game (or the generic plan when `game` is
 /// None) from the saved settings and the pads connected right now. Shared by
 /// the launcher and the UI preview so both always agree.
-pub(crate) async fn build_plan(pool: &SqlitePool, game: Option<&Game>) -> (InputPlan, ControllerSettings) {
+/// The emulator definition id (e.g. "pcsx2") an emulated game runs in.
+pub(crate) async fn emulator_def_for_game(master: &SqlitePool, game: &Game) -> Option<String> {
+    let profile_id = game.emulator_profile_id.as_deref().filter(|s| !s.is_empty())?;
+    let profile = db::get_emulator_profile(master, profile_id).await.ok().flatten()?;
+    let emu = db::get_emulator(master, &profile.emulator_id).await.ok().flatten()?;
+    Some(emu.definition_id)
+}
+
+pub(crate) async fn build_plan(
+    pool: &SqlitePool,
+    master: &SqlitePool,
+    game: Option<&Game>,
+) -> (InputPlan, ControllerSettings) {
     let settings = read_settings(pool).await;
+    let emulator_def = match game {
+        Some(g) if settings.emulator_controllers => emulator_def_for_game(master, g).await,
+        _ => None,
+    };
+    let emulator = emulator_def
+        .as_deref()
+        .filter(|d| emulator_setup::supports(d))
+        .map(emulator_setup::display_name);
     let devices = controller_proxy::enumerate_devices().await;
     let connected: Vec<ControllerKind> = devices.iter().map(|d| d.kind).collect();
     let vigem_ok = vigem::status().await.can_create_virtual;
@@ -140,6 +173,7 @@ pub(crate) async fn build_plan(pool: &SqlitePool, game: Option<&Game>) -> (Input
         has_key_mappings,
         hide_physical_pref: settings.hide_physical,
         hidhide_installed: hidhide::status().installed,
+        emulator,
     });
     (plan, settings)
 }
@@ -197,6 +231,12 @@ pub async fn controller_update_settings(
     if let Some(h) = patch.hide_physical {
         set(SETTING_HIDE_PHYSICAL, if h { "1" } else { "0" }.to_string()).await?;
     }
+    if let Some(v) = patch.emulator_controllers {
+        set(SETTING_EMU_CONTROLLERS, if v { "1" } else { "0" }.to_string()).await?;
+    }
+    if let Some(v) = patch.emulator_fullscreen {
+        set(SETTING_EMU_FULLSCREEN, if v { "1" } else { "0" }.to_string()).await?;
+    }
     Ok(read_settings(&pool).await)
 }
 
@@ -213,7 +253,7 @@ pub async fn controller_plan(
         Some(id) => db::get_game(&pool, &id).await.map_err(|e| e.to_string())?,
         None => None,
     };
-    Ok(build_plan(&pool, game.as_ref()).await.0)
+    Ok(build_plan(&pool, active.master(), game.as_ref()).await.0)
 }
 
 #[tauri::command]
