@@ -17,6 +17,24 @@ export type ControllerAction =
 interface ControllerOptions {
   onAction: (action: ControllerAction) => void;
   enabled?: boolean;
+  /** A modal's handler: keeps working while a modal holds the lock. */
+  modal?: boolean;
+}
+
+// While a modal (e.g. the Play controller picker) is open, page-level
+// handlers stop receiving actions so A/Enter doesn't also launch or navigate
+// behind it.
+let modalLocks = 0;
+
+/** Hold the controller lock while `active` is true. */
+export function useControllerLock(active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    modalLocks += 1;
+    return () => {
+      modalLocks -= 1;
+    };
+  }, [active]);
 }
 
 // Standard Gamepad API mapping (DS4/DS5/Xbox all share this layout when in
@@ -45,17 +63,22 @@ const REPEAT_DELAY = 150; // ms between repeated axis actions
  * and other XInput-compatible controllers in the browser's "standard"
  * gamepad mapping.
  */
-export function useController({ onAction, enabled = true }: ControllerOptions) {
+export function useController({ onAction, enabled = true, modal = false }: ControllerOptions) {
   const lastAxisAction = useRef<{ action: ControllerAction; time: number } | null>(null);
   const prevButtons = useRef<boolean[]>([]);
   const rafId = useRef<number>(0);
   // Hold the latest onAction so we can poll without re-binding RAF each render.
   const onActionRef = useRef(onAction);
-  onActionRef.current = onAction;
+  const modalRef = useRef(modal);
+  modalRef.current = modal;
+  const blocked = () => modalLocks > 0 && !modalRef.current;
+  onActionRef.current = (a: ControllerAction) => {
+    if (!blocked()) onAction(a);
+  };
 
   const handleKeyboard = useCallback(
     (e: KeyboardEvent) => {
-      if (!enabled) return;
+      if (!enabled || blocked()) return;
       // Don't hijack typing in inputs/textareas.
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;

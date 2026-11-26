@@ -13,6 +13,7 @@ import { quitApp } from './lib/quitApp';
 import { api } from './api';
 import { LaunchInputToast } from './components/controller/InputDevice';
 import { DiagnosticsPanel } from './components/controller/DiagnosticsPanel';
+import { PlayWithModal } from './components/controller/PlayWithModal';
 
 const SPLASH_KEY = 'xandstation:splash_seen';
 
@@ -217,6 +218,8 @@ export default function App() {
       <LaunchInputToast />
       {/* Controller diagnostics (Ctrl+Shift+D) */}
       <DiagnosticsPanel />
+      {/* "Play with…" controller picker, opened by every Play button */}
+      <PlayWithModal />
     </>
   );
 }

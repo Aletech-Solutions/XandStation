@@ -1,6 +1,6 @@
 [package]
 name = "xandstation"
-version = "2.3.0"
+version = "2.4.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -46,6 +46,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_Input_XboxController",
 ] }
 # ViGEmBus client — only needed on Windows where the driver exists.
 # `unstable_ds4` enables the virtual DualShock 4 target (Xbox → DS4 layer).

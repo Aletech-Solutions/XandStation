@@ -297,6 +297,11 @@ export function DiagnosticsPanel() {
                         <p className="text-[10px] font-mono text-zinc-500">
                           {p.kind} · VID {hex(p.vendor_id)} PID {hex(p.product_id)} · {p.id}
                         </p>
+                        {p.via === 'xinput' && (
+                          <p className="text-[10px] text-amber-300">
+                            Only visible through XInput — XandStation can&apos;t read its buttons (HidHide?)
+                          </p>
+                        )}
                       </div>
                     </div>
                   ))}

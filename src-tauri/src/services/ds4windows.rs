@@ -223,3 +223,88 @@ pub async fn open_ui(_exe_path: &str) -> Result<()> {
 
 #[cfg(not(windows))]
 pub async fn stop() {}
+
+// ---------------------------------------------------------------------------
+// Finding DS4Windows (the saved path can go stale: another Windows user's
+// Downloads folder, a moved portable copy, …)
+// ---------------------------------------------------------------------------
+
+/// Places DS4Windows is usually installed or unzipped, most likely first.
+pub fn candidate_paths(env: &dyn Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut out: Vec<PathBuf> = vec![];
+    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(base) = env(var) {
+            out.push(PathBuf::from(base).join("DS4Windows").join("DS4Windows.exe"));
+        }
+    }
+    // Unzipped release in Downloads / Desktop / Documents, up to two folders deep
+    // (e.g. Downloads\DS4Windows_3.9.9_x64\DS4Windows\DS4Windows.exe).
+    if let Some(home) = env("USERPROFILE") {
+        for sub in ["Downloads", "Desktop", "Documents"] {
+            let root = PathBuf::from(&home).join(sub);
+            let Ok(rd) = std::fs::read_dir(&root) else { continue };
+            for e in rd.flatten().filter(|e| e.path().is_dir()) {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if !name.contains("ds4") {
+                    continue;
+                }
+                out.push(e.path().join("DS4Windows.exe"));
+                out.push(e.path().join("DS4Windows").join("DS4Windows.exe"));
+            }
+        }
+    }
+    out
+}
+
+/// The saved path when it exists, otherwise the first DS4Windows.exe found.
+pub fn resolve_path(saved: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(p) = saved.filter(|p| Path::new(p).is_file()) {
+        return Some(p.to_string());
+    }
+    candidate_paths(env)
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+pub fn system_env(var: &str) -> Option<String> {
+    std::env::var(var).ok().filter(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn stale_saved_path_falls_back_to_an_installed_copy() {
+        let root = std::env::temp_dir().join(format!("xs-ds4w-{}", std::process::id()));
+        let pf = root.join("Program Files");
+        let home = root.join("Users").join("me");
+        std::fs::create_dir_all(pf.join("DS4Windows")).unwrap();
+        std::fs::create_dir_all(home.join("Downloads").join("DS4Windows_3.9.9_x64").join("DS4Windows")).unwrap();
+        let env = |v: &str| match v {
+            "ProgramFiles" => Some(pf.to_string_lossy().to_string()),
+            "USERPROFILE" => Some(home.to_string_lossy().to_string()),
+            _ => None,
+        };
+        let stale = "C:\\Users\\someone-else\\Downloads\\DS4Windows.exe";
+
+        // Nothing installed yet → None.
+        assert_eq!(resolve_path(Some(stale), &env), None);
+
+        // Unzipped in Downloads → found.
+        let dl = home.join("Downloads/DS4Windows_3.9.9_x64/DS4Windows/DS4Windows.exe");
+        std::fs::write(&dl, b"").unwrap();
+        assert_eq!(resolve_path(Some(stale), &env).as_deref(), Some(dl.to_string_lossy().as_ref()));
+
+        // Installed in Program Files → preferred.
+        let inst = pf.join("DS4Windows/DS4Windows.exe");
+        std::fs::write(&inst, b"").unwrap();
+        assert_eq!(resolve_path(Some(stale), &env).as_deref(), Some(inst.to_string_lossy().as_ref()));
+
+        // A saved path that exists always wins.
+        assert_eq!(resolve_path(Some(dl.to_str().unwrap()), &env).as_deref(), Some(dl.to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

@@ -77,6 +77,75 @@ pub fn gaming_device_paths(json: &str, vid_tags: &[&str]) -> Vec<String> {
     out
 }
 
+/// What HidHide is doing right now, as far as XandStation can tell.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HidHideState {
+    pub installed: bool,
+    /// False when the CLI couldn't be queried (usually: not running as admin).
+    pub readable: bool,
+    pub cloak_on: Option<bool>,
+    pub hidden_devices: Vec<String>,
+    pub allowed_apps: Vec<String>,
+    /// Is this XandStation exe on HidHide's allow-list? None = unknown.
+    pub xandstation_allowed: Option<bool>,
+    /// "xbox" / "playstation" / "nintendo" / "other" for each hidden device.
+    pub hidden_families: Vec<String>,
+    /// Why `readable` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl HidHideState {
+    /// HidHide is hiding a pad of `family` from XandStation.
+    pub fn hides_from_us(&self, family: &str) -> bool {
+        self.cloak_on == Some(true)
+            && self.xandstation_allowed == Some(false)
+            && self.hidden_families.iter().any(|f| f == family)
+    }
+}
+
+/// Values of `--dev-hide "…"` / `--app-reg "…"` lines in CLI output.
+pub fn parse_listing(text: &str, flag: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix(flag))
+        .map(|v| v.trim().trim_matches('"').to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+pub fn family_of_instance(path: &str) -> &'static str {
+    let up = path.to_uppercase();
+    if up.contains("VID_045E") || up.contains("&IG_") {
+        "xbox"
+    } else if up.contains("VID_054C") {
+        "playstation"
+    } else if up.contains("VID_057E") {
+        "nintendo"
+    } else {
+        "other"
+    }
+}
+
+/// Build the state from the three CLI outputs (pure; unit-tested).
+pub fn state_from_cli(cloak: &str, devs: &str, apps: &str, me: &str) -> HidHideState {
+    let hidden_devices = parse_listing(devs, "--dev-hide");
+    let allowed_apps = parse_listing(apps, "--app-reg");
+    let mut hidden_families: Vec<String> =
+        hidden_devices.iter().map(|d| family_of_instance(d).to_string()).collect();
+    hidden_families.sort();
+    hidden_families.dedup();
+    HidHideState {
+        installed: true,
+        readable: true,
+        cloak_on: Some(cloak.to_lowercase().contains("cloak-on")),
+        xandstation_allowed: Some(allowed_apps.iter().any(|a| a.eq_ignore_ascii_case(me))),
+        hidden_devices,
+        allowed_apps,
+        hidden_families,
+        error: None,
+    }
+}
+
 /// True when `listing` (output of `--dev-list` / `--app-list`) already
 /// contains `item`, case-insensitively.
 pub fn listing_contains(listing: &str, item: &str) -> bool {
@@ -210,6 +279,103 @@ pub async fn restore(session: HideSession) {
     eprintln!("[xandstation] hidhide: session restored");
 }
 
+/// Query HidHide (cached for 10 s — plan previews call this often).
+#[cfg(windows)]
+static STATE_CACHE: std::sync::Mutex<Option<(std::time::Instant, HidHideState)>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+pub async fn state() -> HidHideState {
+    if let Ok(c) = STATE_CACHE.lock() {
+        if let Some((at, s)) = c.as_ref() {
+            if at.elapsed() < std::time::Duration::from_secs(10) {
+                return s.clone();
+            }
+        }
+    }
+    let st = read_state_now().await;
+    if let Ok(mut c) = STATE_CACHE.lock() {
+        *c = Some((std::time::Instant::now(), st.clone()));
+    }
+    st
+}
+
+#[cfg(windows)]
+async fn read_state_now() -> HidHideState {
+    let Some(cli) = cli_path() else { return HidHideState::default() };
+    let me = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let cloak = run(&cli, &["--cloak-state"]).await;
+    let devs = run(&cli, &["--dev-list"]).await;
+    let apps = run(&cli, &["--app-list"]).await;
+    match (cloak, devs, apps) {
+        (Ok(c), Ok(d), Ok(a)) => state_from_cli(&c, &d, &a, &me),
+        (c, d, a) => HidHideState {
+            installed: true,
+            readable: false,
+            error: [c.err(), d.err(), a.err()].into_iter().flatten().next().map(|e| e.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+/// Put `apps` on HidHide's allow-list. Tries directly first, then asks for
+/// administrator rights (Windows shows a UAC prompt).
+#[cfg(windows)]
+pub async fn allow_apps(apps: &[String]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let cli = cli_path().ok_or_else(|| anyhow!("HidHide is not installed"))?;
+    let mut direct_ok = true;
+    for a in apps {
+        if run(&cli, &["--app-reg", a]).await.is_err() {
+            direct_ok = false;
+            break;
+        }
+    }
+    if let Ok(mut c) = STATE_CACHE.lock() {
+        *c = None;
+    }
+    if direct_ok {
+        return Ok(());
+    }
+    // Elevated: one UAC prompt per app (the CLI takes one command per run).
+    let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let script = apps
+        .iter()
+        .map(|a| {
+            format!(
+                "Start-Process -FilePath {} -ArgumentList '--app-reg',{} -Verb RunAs -Wait -WindowStyle Hidden",
+                ps_quote(&cli.to_string_lossy()),
+                ps_quote(&format!("\"{a}\""))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut cmd = tokio::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    cmd.as_std_mut().creation_flags(0x0800_0000);
+    let out = cmd.output().await.map_err(|e| anyhow!("couldn't ask for administrator rights: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        if err.contains("canceled") || err.contains("cancelad") {
+            return Err(anyhow!("the administrator prompt was cancelled"));
+        }
+        return Err(anyhow!("HidHide didn't accept the change: {}", err.trim()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub async fn state() -> HidHideState {
+    HidHideState::default()
+}
+
+#[cfg(not(windows))]
+pub async fn allow_apps(_apps: &[String]) -> Result<()> {
+    Err(anyhow!("HidHide is only available on Windows"))
+}
+
 #[cfg(not(windows))]
 pub async fn hide_for_session(_vid_tags: &[&str]) -> Result<HideSession> {
     Err(anyhow!("HidHide is only available on Windows"))
@@ -236,6 +402,37 @@ mod tests {
         );
         assert_eq!(gaming_device_paths(SAMPLE, &["vid_045e"]).len(), 1);
         assert!(gaming_device_paths("not json", &["VID_054C"]).is_empty());
+    }
+
+    #[test]
+    fn state_from_the_gaming_box_cli_output() {
+        // Captured from the gaming box (2026-11-26).
+        let cloak = "--cloak-on\r\n";
+        let devs = "--dev-hide \"HID\\VID_045E&PID_028E&IG_00\\3&25b860ad&0&0000\"\r\n";
+        let apps = "--app-reg \"C:\\Users\\avsou\\Downloads\\DS4Windows_3.9.9_x64\\DS4Windows\\DS4Windows.exe\"\r\n";
+        let me = "G:\\Xandstation\\xandstation.exe";
+        let s = state_from_cli(cloak, devs, apps, me);
+        assert_eq!(s.cloak_on, Some(true));
+        assert_eq!(s.hidden_devices, ["HID\\VID_045E&PID_028E&IG_00\\3&25b860ad&0&0000"]);
+        assert_eq!(s.hidden_families, ["xbox"]);
+        assert_eq!(s.xandstation_allowed, Some(false));
+        assert!(s.hides_from_us("xbox"), "the Xbox pad is hidden from XandStation");
+        assert!(!s.hides_from_us("playstation"));
+
+        let apps2 = format!("{apps}--app-reg \"g:\\xandstation\\XANDSTATION.exe\"\r\n");
+        let s2 = state_from_cli(cloak, devs, &apps2, me);
+        assert_eq!(s2.xandstation_allowed, Some(true));
+        assert!(!s2.hides_from_us("xbox"));
+        let off = state_from_cli("--cloak-off", devs, apps, me);
+        assert!(!off.hides_from_us("xbox"), "cloak off hides nothing");
+    }
+
+    #[test]
+    fn families_from_instance_paths() {
+        assert_eq!(family_of_instance("HID\\VID_045E&PID_0B13\\x"), "xbox");
+        assert_eq!(family_of_instance("HID\\VID_054C&PID_09CC&MI_03\\x"), "playstation");
+        assert_eq!(family_of_instance("HID\\VID_057E&PID_2009\\x"), "nintendo");
+        assert_eq!(family_of_instance("HID\\VID_2DC8&PID_6001\\x"), "other");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   DiagEvent,
+  InputDevice,
+  HidHideState,
   AppSettings,
   AutoFetchResult,
   ControllerOverride,
@@ -203,8 +205,11 @@ export const api = {
     updateSettings: (patch: ControllerSettingsPatch): Promise<ControllerSettings> =>
       invoke('controller_update_settings', { patch }),
     /** What will happen with controllers when `gameId` is launched now. */
-    plan: (gameId?: string | null): Promise<InputPlan> =>
-      invoke('controller_plan', { gameId: gameId ?? null }),
+    plan: (gameId?: string | null, device?: InputDevice | null): Promise<InputPlan> =>
+      invoke('controller_plan', { gameId: gameId ?? null, device: device ?? null }),
+    hidhideState: (): Promise<HidHideState> => invoke('hidhide_state'),
+    /** Add XandStation (and DS4Windows) to HidHide's allow-list. May show a UAC prompt. */
+    hidhideAllowXandstation: (): Promise<HidHideState> => invoke('hidhide_allow_xandstation'),
     /** Whether HidHide is installed. Never throws. */
     hidhideStatus: (): Promise<HidHideStatus> => invoke('hidhide_status'),
     /** Local controller diagnostics (nothing leaves the machine). */

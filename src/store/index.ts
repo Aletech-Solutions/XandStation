@@ -64,7 +64,8 @@ interface LibraryState {
   toggleSortDirection: () => void;
   setViewMode: (mode: ViewMode) => void;
   setAppMode: (mode: AppMode) => void;
-  launchGame: (gameId: string) => Promise<void>;
+  /** Play. Opens the "Play with…" modal first unless `confirmed` or the user turned it off. */
+  launchGame: (gameId: string, opts?: { confirmed?: boolean }) => Promise<void>;
   stopGame: (gameId: string) => Promise<void>;
   minimizeGame: (gameId: string) => Promise<void>;
   clearLaunchError: () => void;
@@ -164,9 +165,16 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
   setAppMode: (appMode) => set({ appMode }),
 
-  launchGame: async (gameId) => {
+  launchGame: async (gameId, opts) => {
     const { isLaunching, runningGameId } = get();
     if (isLaunching || runningGameId) return;
+
+    const input = useInputStore.getState();
+    if (!opts?.confirmed && (input.settings?.ask_on_play ?? true)) {
+      input.setPlayPrompt(gameId);
+      return;
+    }
+    if (input.playPrompt) input.setPlayPrompt(null);
 
     set({ isLaunching: true, launchError: null, showLaunchSplash: true });
     setTimeout(() => set({ showLaunchSplash: false }), 15000);

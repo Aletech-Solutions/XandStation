@@ -46,6 +46,20 @@ pub fn run() {
                     serde_json::Value::Null,
                 );
                 services::controller_proxy::start_pad_watcher();
+                tauri::async_runtime::spawn(async {
+                    let st = services::hidhide::state().await;
+                    if st.installed {
+                        let msg = if !st.readable {
+                            "HidHide is installed but XandStation can't read its settings (not running as administrator)".to_string()
+                        } else if st.cloak_on == Some(true) && st.xandstation_allowed == Some(false) && !st.hidden_devices.is_empty() {
+                            format!("HidHide is hiding {} controller(s) from XandStation ({}). Allow XandStation in Settings → Controllers.", st.hidden_devices.len(), st.hidden_families.join(", "))
+                        } else {
+                            format!("HidHide: cloak {}, {} hidden device(s), XandStation allowed: {:?}", if st.cloak_on == Some(true) { "on" } else { "off" }, st.hidden_devices.len(), st.xandstation_allowed)
+                        };
+                        let warn = !st.readable || st.hides_from_us("xbox") || st.hides_from_us("playstation");
+                        services::diag::log("pads", if warn { services::diag::Level::Warn } else { services::diag::Level::Info }, msg, None, serde_json::to_value(&st).unwrap_or_default());
+                    }
+                });
             }
 
             app.manage(services::controller_proxy::ControllerProxies::new());
@@ -227,6 +241,8 @@ pub fn run() {
             commands::controller::controller_update_settings,
             commands::controller::controller_plan,
             commands::controller::hidhide_status,
+            commands::controller::hidhide_state,
+            commands::controller::hidhide_allow_xandstation,
             commands::controller::diag_recent,
             commands::controller::diag_clear,
             commands::controller::diag_set_input_monitor,

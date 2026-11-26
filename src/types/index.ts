@@ -429,6 +429,8 @@ export interface PhysicalController {
   native_xinput: boolean;
   vendor_id?: number | null;
   product_id?: number | null;
+  /** "wgi" = fully readable; "xinput" = only XInput sees it (hidden from XandStation). */
+  via?: 'wgi' | 'xinput' | string;
 }
 
 /** Per-game controller override value.
@@ -474,6 +476,7 @@ export interface ControllerSettingsPatch {
   hide_physical?: boolean;
   emulator_controllers?: boolean;
   emulator_fullscreen?: boolean;
+  ask_on_play?: boolean;
 }
 
 export interface KeyMapping {
@@ -517,6 +520,20 @@ export interface ControllerSettings {
   emulator_controllers: boolean;
   /** Start every emulated game fullscreen. */
   emulator_fullscreen: boolean;
+  /** Ask which controller to use every time Play is pressed. */
+  ask_on_play: boolean;
+}
+
+/** What HidHide is doing (see services/hidhide.rs). */
+export interface HidHideState {
+  installed: boolean;
+  readable: boolean;
+  cloak_on?: boolean | null;
+  hidden_devices: string[];
+  allowed_apps: string[];
+  xandstation_allowed?: boolean | null;
+  hidden_families: string[];
+  error?: string;
 }
 
 export interface AppSettings {

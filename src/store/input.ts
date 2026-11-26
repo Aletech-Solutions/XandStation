@@ -21,6 +21,9 @@ interface InputState {
   /** Controller diagnostics panel open. */
   diagOpen: boolean;
   setDiagOpen: (open: boolean) => void;
+  /** Game waiting in the "Play with…" modal (null = closed). */
+  playPrompt: string | null;
+  setPlayPrompt: (gameId: string | null) => void;
 
   load: () => Promise<void>;
   setDevice: (device: InputDevice) => Promise<void>;
@@ -36,6 +39,8 @@ export const useInputStore = create<InputState>((set, get) => ({
   lastLaunch: null,
   diagOpen: false,
   setDiagOpen: (diagOpen) => set({ diagOpen }),
+  playPrompt: null,
+  setPlayPrompt: (playPrompt) => set({ playPrompt }),
 
   load: async () => {
     try {

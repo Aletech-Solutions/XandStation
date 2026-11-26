@@ -20,6 +20,7 @@ const SETTING_DEADZONE: &str = "controller.stick_deadzone";
 const SETTING_HIDE_PHYSICAL: &str = "controller.hide_physical";
 const SETTING_EMU_CONTROLLERS: &str = "emulators.auto_controllers";
 const SETTING_EMU_FULLSCREEN: &str = "emulators.fullscreen";
+const SETTING_ASK_ON_PLAY: &str = "controller.ask_on_play";
 
 /// Default radial stick deadzone, percent.
 pub const DEFAULT_DEADZONE_PCT: u8 = 8;
@@ -45,6 +46,8 @@ pub struct ControllerSettings {
     pub emulator_controllers: bool,
     /// Start every emulated game fullscreen.
     pub emulator_fullscreen: bool,
+    /// Ask which controller to use every time Play is pressed.
+    pub ask_on_play: bool,
 }
 
 /// Partial update sent by the UI; `None` fields are left unchanged.
@@ -56,6 +59,7 @@ pub struct ControllerSettingsPatch {
     pub hide_physical: Option<bool>,
     pub emulator_controllers: Option<bool>,
     pub emulator_fullscreen: Option<bool>,
+    pub ask_on_play: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -95,7 +99,22 @@ async fn setting(pool: &SqlitePool, key: &str) -> Option<String> {
 
 pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
     let mode = read_global_mode(pool).await;
-    let ds4windows_path = setting(pool, SETTING_DS4W_PATH).await;
+    let saved_ds4w = setting(pool, SETTING_DS4W_PATH).await;
+    let ds4windows_path = ds4windows::resolve_path(saved_ds4w.as_deref(), &ds4windows::system_env);
+    if saved_ds4w.is_some() && ds4windows_path != saved_ds4w {
+        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            diag::warn(
+                "layer",
+                match &ds4windows_path {
+                    Some(p) => format!("saved DS4Windows path doesn't exist; using {p}"),
+                    None => "saved DS4Windows path doesn't exist and DS4Windows wasn't found anywhere".to_string(),
+                },
+                None,
+                serde_json::json!({ "saved": saved_ds4w, "using": ds4windows_path }),
+            );
+        }
+    }
     let input_device = setting(pool, SETTING_INPUT_DEVICE)
         .await
         .map(|v| InputDevice::parse(&v))
@@ -116,6 +135,7 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
     let flag = |v: Option<String>| v.map(|v| v != "0").unwrap_or(true);
     let emulator_controllers = flag(setting(pool, SETTING_EMU_CONTROLLERS).await);
     let emulator_fullscreen = flag(setting(pool, SETTING_EMU_FULLSCREEN).await);
+    let ask_on_play = flag(setting(pool, SETTING_ASK_ON_PLAY).await);
     ControllerSettings {
         global_enabled: mode != "none",
         global_mode: mode,
@@ -126,6 +146,7 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
         hide_physical,
         emulator_controllers,
         emulator_fullscreen,
+        ask_on_play,
     }
 }
 
@@ -145,7 +166,21 @@ pub(crate) async fn build_plan(
     master: &SqlitePool,
     game: Option<&Game>,
 ) -> (InputPlan, ControllerSettings) {
-    let settings = read_settings(pool).await;
+    build_plan_for(pool, master, game, None).await
+}
+
+/// Like [`build_plan`], optionally previewing another device than the saved one
+/// (the Play modal shows the plan for each choice before it's saved).
+pub(crate) async fn build_plan_for(
+    pool: &SqlitePool,
+    master: &SqlitePool,
+    game: Option<&Game>,
+    device: Option<InputDevice>,
+) -> (InputPlan, ControllerSettings) {
+    let mut settings = read_settings(pool).await;
+    if let Some(d) = device {
+        settings.input_device = d;
+    }
     let emulator_def = match game {
         Some(g) if settings.emulator_controllers => emulator_def_for_game(master, g).await,
         _ => None,
@@ -175,7 +210,39 @@ pub(crate) async fn build_plan(
         hidhide_installed: hidhide::status().installed,
         emulator,
     });
+    let mut plan = plan;
+    add_visibility_warnings(&mut plan, &devices).await;
     (plan, settings)
+}
+
+/// Warnings about pads XandStation itself can't read (HidHide), appended
+/// after the pure resolver.
+async fn add_visibility_warnings(plan: &mut InputPlan, devices: &[PhysicalController]) {
+    let family = match plan.device {
+        InputDevice::Xbox => "xbox",
+        InputDevice::Playstation => "playstation",
+        _ => return,
+    };
+    let hh = hidhide::state().await;
+    if hh.hides_from_us(family) {
+        plan.warnings.push(format!(
+            "HidHide is hiding your {} from XandStation. Settings → Controllers → \"Allow XandStation in HidHide\" fixes it.",
+            if family == "xbox" { "Xbox controller" } else { "PlayStation controller" }
+        ));
+    }
+    // The Xbox pad is only visible through XInput: fine for native play,
+    // but layers that read the pad themselves can't use it.
+    let xinput_only = devices.iter().any(|d| d.via == "xinput")
+        && !devices.iter().any(|d| d.kind == ControllerKind::Xbox && d.via == "wgi");
+    if family == "xbox"
+        && xinput_only
+        && matches!(plan.layer, input_plan::Layer::Keymap | input_plan::Layer::VirtualDs4)
+    {
+        plan.warnings.push(
+            "XandStation can see your Xbox controller only through XInput, so it can't translate its buttons. Allow XandStation in HidHide (Settings → Controllers)."
+                .to_string(),
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +301,9 @@ pub async fn controller_update_settings(
     if let Some(v) = patch.emulator_controllers {
         set(SETTING_EMU_CONTROLLERS, if v { "1" } else { "0" }.to_string()).await?;
     }
+    if let Some(v) = patch.ask_on_play {
+        set(SETTING_ASK_ON_PLAY, if v { "1" } else { "0" }.to_string()).await?;
+    }
     if let Some(v) = patch.emulator_fullscreen {
         set(SETTING_EMU_FULLSCREEN, if v { "1" } else { "0" }.to_string()).await?;
     }
@@ -247,13 +317,39 @@ pub async fn controller_update_settings(
 pub async fn controller_plan(
     active: State<'_, ActiveProfile>,
     game_id: Option<String>,
+    device: Option<InputDevice>,
 ) -> Result<InputPlan, String> {
     let pool = active.profile_pool().await;
     let game = match game_id {
         Some(id) => db::get_game(&pool, &id).await.map_err(|e| e.to_string())?,
         None => None,
     };
-    Ok(build_plan(&pool, active.master(), game.as_ref()).await.0)
+    Ok(build_plan_for(&pool, active.master(), game.as_ref(), device).await.0)
+}
+
+/// What HidHide is doing (cloak, hidden pads, whether XandStation is allowed).
+#[tauri::command]
+pub async fn hidhide_state() -> Result<hidhide::HidHideState, String> {
+    Ok(hidhide::state().await)
+}
+
+/// Put XandStation (and DS4Windows, when found) on HidHide's allow-list so
+/// hidden pads are visible to them. May show a UAC prompt.
+#[tauri::command]
+pub async fn hidhide_allow_xandstation(active: State<'_, ActiveProfile>) -> Result<hidhide::HidHideState, String> {
+    let mut apps = vec![std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string()];
+    let pool = active.profile_pool().await;
+    if let Some(p) = read_settings(&pool).await.ds4windows_path {
+        apps.push(p);
+    }
+    let res = hidhide::allow_apps(&apps).await;
+    let st = hidhide::state().await;
+    match &res {
+        Ok(()) => diag::info("pads", "added XandStation to HidHide's allow-list", None, serde_json::json!({ "apps": apps, "state": st })),
+        Err(e) => diag::warn("pads", format!("couldn't add XandStation to HidHide: {e}"), None, serde_json::json!({ "apps": apps })),
+    }
+    res.map_err(|e| e.to_string())?;
+    Ok(st)
 }
 
 #[tauri::command]
@@ -511,6 +607,8 @@ pub async fn diag_report(
         "pads": pads,
         "vigem": vigem::status().await,
         "hidhide": hidhide::status(),
+        "hidhide_state": hidhide::state().await,
+        "xinput_slots": controller_proxy::xinput_slots(),
         "ds4windows_running": ds4windows::is_running().await,
         "plan_without_game": plan,
         "log_dir": diag::log_dir(),

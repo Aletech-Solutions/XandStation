@@ -34,7 +34,7 @@ import { Button } from '../ui/Button';
 import { BulkTrailerModal } from './BulkTrailerModal';
 import { BulkMetadataModal } from './BulkMetadataModal';
 import { StorageDrivesSection } from './StorageDrivesSection';
-import type { ControllerSettings, HidHideStatus, PhysicalController, VigemStatus, YtdlpStatus } from '../../types';
+import type { ControllerSettings, HidHideState, HidHideStatus, PhysicalController, VigemStatus, YtdlpStatus } from '../../types';
 import {
   DeviceGlyph,
   InputDeviceCards,
@@ -91,6 +91,7 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
     hide_physical: false,
     emulator_controllers: true,
     emulator_fullscreen: true,
+    ask_on_play: true,
   });
   const [devices, setDevices] = useState<PhysicalController[]>([]);
   const [refreshingDevices, setRefreshingDevices] = useState(false);
@@ -98,6 +99,24 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
   const [ds4Running, setDs4Running] = useState(false);
   const [ds4Toggling, setDs4Toggling] = useState(false);
   const [hidhide, setHidhide] = useState<HidHideStatus>({ installed: false });
+  const [hhState, setHhState] = useState<HidHideState | null>(null);
+  const [hhFixing, setHhFixing] = useState(false);
+  const [hhError, setHhError] = useState('');
+  useEffect(() => {
+    api.controllers.hidhideState().then(setHhState).catch(() => setHhState(null));
+  }, []);
+  const allowInHidHide = async () => {
+    setHhFixing(true);
+    setHhError('');
+    try {
+      setHhState(await api.controllers.hidhideAllowXandstation());
+      useInputStore.getState().touch();
+    } catch (e) {
+      setHhError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setHhFixing(false);
+    }
+  };
 
   // Input device (keyboard / Xbox / PlayStation / auto) — shared store so the
   // Play-button pickers stay in sync with this section.
@@ -792,6 +811,20 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
             Pick what you play with. Every time you press Play, XandStation sets up the matching
             compatibility layer. You can also switch it next to any Play button.
           </p>
+          <label className="mb-3 flex items-start gap-3 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              className="mt-0.5 accent-violet-500"
+              checked={inputSettings?.ask_on_play ?? true}
+              onChange={(e) => patchInput({ ask_on_play: e.target.checked })}
+            />
+            <span>
+              <span className="text-xs text-zinc-200">Ask which controller every time I press Play</span>
+              <span className="block text-[10px] text-zinc-500 mt-0.5">
+                Shows a quick picker (keyboard, Xbox, PlayStation) with what will be set up for that game.
+              </span>
+            </span>
+          </label>
           <button
             type="button"
             onClick={() => useInputStore.getState().setDiagOpen(true)}
@@ -1167,9 +1200,26 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
                 )}
               </div>
               <div className="text-[10px] text-zinc-500">
-                Only needed for &quot;Hide the real controller from games&quot;.
+                {hhState?.readable && hhState.cloak_on && hhState.xandstation_allowed === false && hhState.hidden_devices.length > 0 ? (
+                  <span className="text-amber-300">
+                    Hiding {hhState.hidden_devices.length} controller(s) ({hhState.hidden_families.join(', ')}) from XandStation, so
+                    XandStation can&apos;t read them.
+                  </span>
+                ) : hhState?.readable && hhState.xandstation_allowed ? (
+                  <span>XandStation is on HidHide&apos;s allow-list, so it sees every controller.</span>
+                ) : hhState?.installed && !hhState.readable ? (
+                  <span>Couldn&apos;t read HidHide&apos;s settings without administrator rights.</span>
+                ) : (
+                  <span>Only needed for &quot;Hide the real controller from games&quot;.</span>
+                )}
+                {hhError && <span className="block text-red-400">{hhError}</span>}
               </div>
             </div>
+            {hidhide.installed && hhState?.xandstation_allowed !== true && (
+              <Button variant="secondary" size="sm" onClick={allowInHidHide} disabled={hhFixing}>
+                {hhFixing ? 'Asking Windows…' : 'Allow XandStation in HidHide'}
+              </Button>
+            )}
             {!hidhide.installed && (
               <Button
                 variant="secondary"

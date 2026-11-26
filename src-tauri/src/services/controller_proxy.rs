@@ -51,6 +51,51 @@ pub struct PhysicalController {
     pub vendor_id: Option<u16>,
     #[serde(default)]
     pub product_id: Option<u16>,
+    /// How it was seen: "wgi" (Windows.Gaming.Input, full access) or
+    /// "xinput" (only the XInput API sees it — XandStation can't read its
+    /// buttons, usually because HidHide hides it from XandStation).
+    #[serde(default = "default_via")]
+    pub via: String,
+}
+
+fn default_via() -> String {
+    "wgi".to_string()
+}
+
+/// Add XInput-only Xbox pads (seen by XInput but not by gilrs/WGI) to `wgi`
+/// so the plan and the UI still know an Xbox pad is plugged in. Pure.
+pub fn merge_xinput(mut wgi: Vec<PhysicalController>, xinput_slots: &[u32]) -> Vec<PhysicalController> {
+    let wgi_xbox = wgi.iter().filter(|p| p.kind == ControllerKind::Xbox).count();
+    for slot in xinput_slots.iter().skip(wgi_xbox) {
+        wgi.push(PhysicalController {
+            id: format!("xinput-{slot}"),
+            name: format!("Xbox controller (XInput slot {})", slot + 1),
+            kind: ControllerKind::Xbox,
+            native_xinput: true,
+            vendor_id: None,
+            product_id: None,
+            via: "xinput".to_string(),
+        });
+    }
+    wgi
+}
+
+/// XInput user slots (0–3) with a controller connected.
+pub fn xinput_slots() -> Vec<u32> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+        (0..4u32)
+            .filter(|&i| {
+                let mut st = XINPUT_STATE::default();
+                unsafe { XInputGetState(i, &mut st) == 0 }
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec![]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,7 +407,37 @@ mod win_impl {
         diag::info("pads", format!("{} controller(s) at startup", pads.len()), None, serde_json::json!({ "pads": pads }));
 
         let mut buckets: HashMap<(GamepadId, Axis), i8> = HashMap::new();
+        let mut last_slots: Vec<u32> = xinput_slots();
+        let mut tick: u32 = 0;
+        diag::info("pads", format!("XInput slots in use at startup: {last_slots:?}"), None, serde_json::Value::Null);
         loop {
+            tick = tick.wrapping_add(1);
+            if tick % 120 == 0 {
+                // ~2 s: compare what XInput sees with what WGI/gilrs sees.
+                let slots = xinput_slots();
+                if slots != last_slots {
+                    let wgi_xbox = gilrs
+                        .gamepads()
+                        .filter(|(_, g)| detect_kind(g.name(), g.vendor_id()) == ControllerKind::Xbox)
+                        .count();
+                    let data = serde_json::json!({ "xinput_slots": slots, "xbox_pads_visible_to_xandstation": wgi_xbox });
+                    if slots.len() > wgi_xbox {
+                        diag::warn(
+                            "pads",
+                            format!(
+                                "Windows reports {} Xbox/XInput controller(s) but XandStation can only read {} — HidHide is probably hiding it from XandStation",
+                                slots.len(),
+                                wgi_xbox
+                            ),
+                            None,
+                            data,
+                        );
+                    } else {
+                        diag::info("pads", format!("XInput slots in use: {slots:?}"), None, data);
+                    }
+                    last_slots = slots;
+                }
+            }
             while let Some(ev) = gilrs.next_event() {
                 let name = gilrs.gamepad(ev.id).name().to_string();
                 match ev.event {
@@ -402,7 +477,7 @@ mod win_impl {
 
     /// Snapshot the list of currently connected gamepads.
     pub(super) async fn do_enumerate() -> Vec<PhysicalController> {
-        tokio::task::spawn_blocking(|| {
+        let wgi = tokio::task::spawn_blocking(|| {
             let mut gilrs = match Gilrs::new() {
                 Ok(g) => g,
                 Err(e) => {
@@ -423,12 +498,15 @@ mod win_impl {
                         kind,
                         vendor_id: gp.vendor_id(),
                         product_id: gp.product_id(),
+                        via: "wgi".to_string(),
                     }
                 })
                 .collect()
         })
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+        // Xbox pads only XInput can see (e.g. hidden from us by HidHide).
+        merge_xinput(wgi, &xinput_slots())
     }
 
     /// Best connected pad for `source`, by rank then by gilrs order.
@@ -884,6 +962,35 @@ mod tests {
         assert_eq!(detect_kind("Wireless Controller", None), ControllerKind::Ds4);
         assert_eq!(detect_kind("XInput Controller #1", None), ControllerKind::Xbox);
         assert_eq!(detect_kind("8BitDo", Some(0x2DC8)), ControllerKind::Generic);
+    }
+
+    fn pad(kind: ControllerKind, via: &str) -> PhysicalController {
+        PhysicalController {
+            id: format!("{kind:?}"),
+            name: format!("{kind:?}"),
+            kind,
+            native_xinput: kind == ControllerKind::Xbox,
+            vendor_id: None,
+            product_id: None,
+            via: via.into(),
+        }
+    }
+
+    #[test]
+    fn xinput_only_pads_are_added_once() {
+        use ControllerKind::*;
+        // DS4 via WGI, an Xbox pad hidden from WGI but on XInput slot 0.
+        let m = merge_xinput(vec![pad(Ds4, "wgi")], &[0]);
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[1].kind, m[1].via.as_str(), m[1].id.as_str()), (Xbox, "xinput", "xinput-0"));
+        // Xbox pad visible to WGI too → not duplicated.
+        let m = merge_xinput(vec![pad(Xbox, "wgi")], &[0]);
+        assert_eq!(m.len(), 1);
+        // Two XInput pads, one visible → one extra.
+        let m = merge_xinput(vec![pad(Xbox, "wgi")], &[0, 2]);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1].id, "xinput-2");
+        assert!(merge_xinput(vec![], &[]).is_empty());
     }
 
     #[test]
