@@ -47,11 +47,16 @@ pub async fn is_running() -> bool {
 
 /// Start DS4Windows from `exe_path` if it is not already running.
 ///
-/// Returns `Ok(())` whether DS4Windows was already running or was just
-/// launched.  Best-effort: errors are logged but never propagated to the
-/// caller so a missing / mis-configured path never blocks game launch.
+/// Returns `Ok(())` once DS4Windows is running (already, or just started and
+/// still alive). Returns `Err` when it can't start or exits straight away, so
+/// the launch log never says "started" for a copy that crashed. Never waits
+/// on a dialog: .NET error popups are switched off and every wait is bounded
+/// (about 10 s in the worst case).
 #[cfg(windows)]
 pub async fn start(exe_path: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use tokio::time::{sleep, timeout, Duration, Instant};
+
     let path = exe_path.trim();
     if path.is_empty() {
         return Ok(());
@@ -70,6 +75,10 @@ pub async fn start(exe_path: &str) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(problem) = launch_problem(Path::new(path), &system_env) {
+        anyhow::bail!("{problem}");
+    }
+
     let working_dir = Path::new(path)
         .parent()
         .map(|p| p.to_string_lossy().to_string());
@@ -81,36 +90,50 @@ pub async fn start(exe_path: &str) -> Result<()> {
     // Only null stdin — let stdout/stderr inherit so the .NET runtime
     // can initialize properly (same pattern as the Ryujinx fix).
     cmd.stdin(std::process::Stdio::null());
-
+    // A .NET startup failure becomes an exit code instead of a modal dialog
+    // that would hold the launch until someone clicks OK.
+    cmd.env("DOTNET_DISABLE_GUI_ERRORS", "1");
     // CREATE_NEW_PROCESS_GROUP instead of DETACHED_PROCESS: DS4Windows is
     // a .NET WPF app that needs proper process initialization to enumerate
     // HID/USB devices. DETACHED_PROCESS strips I/O handles and can prevent
     // the device-detection subsystem from starting.
-    use std::os::windows::process::CommandExt;
     cmd.as_std_mut().creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("Failed to start DS4Windows at '{path}'"))?;
 
-    eprintln!("[xandstation] ds4windows: started '{path}' (background) — waiting for it to be ready");
+    eprintln!("[xandstation] ds4windows: started '{path}' — checking it stays up");
 
-    // Poll until DS4Windows is confirmed running, up to 10 seconds.
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
-    loop {
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-        if is_running().await {
-            eprintln!("[xandstation] ds4windows: process confirmed running");
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            eprintln!("[xandstation] ds4windows: timed out waiting for process — continuing anyway");
-            break;
+    // A broken copy dies within a second or two. Watch it for 3 s.
+    let watch_until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < watch_until {
+        sleep(Duration::from_millis(250)).await;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // DS4Windows hands off to an instance that is already up and
+                // exits; that's fine.
+                if is_running().await {
+                    break;
+                }
+                anyhow::bail!(
+                    "DS4Windows exited right after starting ({status}). Open it by hand once to see why, or pick another copy in Settings → Controllers."
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("[xandstation] ds4windows: can't poll the process: {e}");
+                break;
+            }
         }
     }
+    // The child handle is dropped without killing: DS4Windows keeps running.
+    drop(child);
 
-    // Explicitly tell DS4Windows to connect all controllers. The background
-    // process may have started its service but not auto-connected gamepads
-    // in every scenario — `-command Start` forces a full HID scan.
+    // Tell DS4Windows to connect all controllers. The background process may
+    // have started its service but not auto-connected gamepads in every
+    // scenario — `-command Start` forces a full HID scan. Bounded, because a
+    // stuck second instance must not hold the game back.
     eprintln!("[xandstation] ds4windows: sending -command Start to attach controllers");
     let mut start_cmd = tokio::process::Command::new(path);
     start_cmd.args(["-command", "Start"]);
@@ -118,16 +141,25 @@ pub async fn start(exe_path: &str) -> Result<()> {
         start_cmd.current_dir(cwd);
     }
     start_cmd
+        .env("DOTNET_DISABLE_GUI_ERRORS", "1")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     start_cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let _ = start_cmd.status().await;
+    match timeout(Duration::from_secs(5), start_cmd.status()).await {
+        Ok(_) => {}
+        Err(_) => eprintln!("[xandstation] ds4windows: -command Start took over 5 s, moving on"),
+    }
 
-    // Buffer so the virtual Xbox 360 controller has time to fully
-    // register with Windows before the game enumerates input devices.
-    eprintln!("[xandstation] ds4windows: waiting 3s for virtual controller registration");
-    tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+    if !is_running().await {
+        anyhow::bail!("DS4Windows stopped before the game could start. Open it by hand once to see why.");
+    }
+
+    // Buffer so the virtual controller has time to fully register with
+    // Windows before the game enumerates input devices.
+    eprintln!("[xandstation] ds4windows: waiting 2s for virtual controller registration");
+    sleep(Duration::from_secs(2)).await;
     eprintln!("[xandstation] ds4windows: ready");
     Ok(())
 }
@@ -257,14 +289,107 @@ pub fn candidate_paths(env: &dyn Fn(&str) -> Option<String>) -> Vec<std::path::P
     out
 }
 
-/// The saved path when it exists, otherwise the first DS4Windows.exe found.
-pub fn resolve_path(saved: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    if let Some(p) = saved.filter(|p| Path::new(p).is_file()) {
-        return Some(p.to_string());
+/// Why the DS4Windows at `exe` can't start, or `None` when it looks runnable.
+///
+/// DS4Windows 3.x is a .NET app. A self-contained build ships `hostpolicy.dll`
+/// next to the exe; a framework-dependent build ships
+/// `DS4Windows.runtimeconfig.json` and needs that .NET runtime installed. A
+/// folder with neither (a half-removed install) makes .NET pop up an error
+/// dialog that waits for a click, so we never try to start one.
+pub fn launch_problem(exe: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if !exe.is_file() {
+        return Some(format!("{} doesn't exist", exe.display()));
     }
-    candidate_paths(env)
-        .into_iter()
-        .find(|p| p.is_file())
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    if dir.join("hostpolicy.dll").is_file() {
+        return None; // self-contained
+    }
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let rc = dir.join(format!("{stem}.runtimeconfig.json"));
+    let Ok(text) = std::fs::read_to_string(&rc) else {
+        if dir.join(format!("{stem}.dll")).is_file() {
+            return Some(format!(
+                "the DS4Windows copy in {} is broken (its .NET startup file {stem}.runtimeconfig.json is missing); reinstall it or pick another copy",
+                dir.display()
+            ));
+        }
+        return None; // old single-file / .NET Framework build: nothing to check
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Some(format!("{} can't be read", rc.display()));
+    };
+    let opts = &json["runtimeOptions"];
+    let mut frameworks: Vec<&serde_json::Value> = vec![];
+    if opts["framework"].is_object() {
+        frameworks.push(&opts["framework"]);
+    }
+    if let Some(list) = opts["frameworks"].as_array() {
+        frameworks.extend(list.iter());
+    }
+    let dotnet_roots: Vec<std::path::PathBuf> = ["DOTNET_ROOT", "ProgramFiles", "ProgramW6432"]
+        .iter()
+        .filter_map(|v| env(v))
+        .map(|b| {
+            let b = std::path::PathBuf::from(b);
+            if b.join("shared").is_dir() { b } else { b.join("dotnet") }
+        })
+        .collect();
+    for fw in frameworks {
+        let (Some(name), Some(version)) = (fw["name"].as_str(), fw["version"].as_str()) else { continue };
+        let major = version.split('.').next().unwrap_or("");
+        let installed = dotnet_roots.iter().any(|root| {
+            std::fs::read_dir(root.join("shared").join(name))
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let v = e.file_name().to_string_lossy().to_string();
+                        v.split('.').next() == Some(major)
+                    })
+                })
+                .unwrap_or(false)
+        });
+        if !installed {
+            return Some(format!(
+                "DS4Windows needs {name} {major}.x, which isn't installed (get the .NET {major} Desktop Runtime x64)"
+            ));
+        }
+    }
+    None
+}
+
+/// The same path moved to the current user's profile, for a saved path that
+/// points into another Windows account (C:\Users\other\Downloads\... →
+/// C:\Users\me\Downloads\...).
+fn in_current_profile(saved: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    let home = env("USERPROFILE")?;
+    let norm = saved.replace('/', "\\");
+    let lower = norm.to_lowercase();
+    let i = lower.find("\\users\\")?;
+    let rest = &norm[i + "\\users\\".len()..];
+    let after_user = rest.find('\\').map(|j| &rest[j + 1..])?;
+    let mut p = std::path::PathBuf::from(home);
+    for part in after_user.split('\\').filter(|s| !s.is_empty()) {
+        p.push(part);
+    }
+    Some(p)
+}
+
+/// The DS4Windows to use: the saved path when it can start, then the same
+/// folder in the current account, then the usual install spots. Copies that
+/// can't start are skipped; if none can, the first one that exists is
+/// returned so starting it reports why.
+pub fn resolve_path(saved: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut candidates: Vec<std::path::PathBuf> = vec![];
+    if let Some(s) = saved.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(std::path::PathBuf::from(s));
+        if let Some(p) = in_current_profile(s, env) {
+            candidates.push(p);
+        }
+    }
+    candidates.extend(candidate_paths(env));
+    candidates
+        .iter()
+        .find(|p| launch_problem(p, env).is_none())
+        .or_else(|| candidates.iter().find(|p| p.is_file()))
         .map(|p| p.to_string_lossy().to_string())
 }
 
@@ -306,5 +431,124 @@ mod path_tests {
         // A saved path that exists always wins.
         assert_eq!(resolve_path(Some(dl.to_str().unwrap()), &env).as_deref(), Some(dl.to_string_lossy().as_ref()));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct Box5 {
+        root: std::path::PathBuf,
+        pf: std::path::PathBuf,
+        home: std::path::PathBuf,
+    }
+
+    impl Box5 {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("xs-ds4w-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let pf = root.join("Program Files");
+            let home = root.join("Users").join("me");
+            std::fs::create_dir_all(&pf).unwrap();
+            std::fs::create_dir_all(home.join("Downloads")).unwrap();
+            Box5 { root, pf, home }
+        }
+        fn env(&self) -> impl Fn(&str) -> Option<String> + '_ {
+            move |v: &str| match v {
+                "ProgramFiles" => Some(self.pf.to_string_lossy().to_string()),
+                "USERPROFILE" => Some(self.home.to_string_lossy().to_string()),
+                _ => None,
+            }
+        }
+        fn put(&self, dir: &std::path::Path, files: &[(&str, &str)]) -> std::path::PathBuf {
+            std::fs::create_dir_all(dir).unwrap();
+            for (name, body) in files {
+                std::fs::write(dir.join(name), body).unwrap();
+            }
+            dir.join("DS4Windows.exe")
+        }
+        fn install_dotnet(&self, name: &str, version: &str) {
+            std::fs::create_dir_all(self.pf.join("dotnet").join("shared").join(name).join(version)).unwrap();
+        }
+    }
+
+    impl Drop for Box5 {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const RC_NET8: &str = r#"{"runtimeOptions":{"tfm":"net8.0","frameworks":[
+        {"name":"Microsoft.NETCore.App","version":"8.0.0"},
+        {"name":"Microsoft.WindowsDesktop.App","version":"8.0.0"}]}}"#;
+
+    /// The gaming box on 2026-11-26: a half-removed 3.3.3 in Program Files
+    /// (exe + dll, no runtimeconfig) and a good 3.9.9 in Downloads. The
+    /// broken copy popped a .NET dialog and held the launch for a minute.
+    #[test]
+    fn broken_program_files_copy_is_skipped_for_a_working_one() {
+        let b = Box5::new("broken");
+        b.install_dotnet("Microsoft.NETCore.App", "8.0.20");
+        b.install_dotnet("Microsoft.WindowsDesktop.App", "8.0.20");
+        let broken = b.put(&b.pf.join("DS4Windows"), &[("DS4Windows.exe", ""), ("DS4Windows.dll", "")]);
+        let good = b.put(
+            &b.home.join("Downloads").join("DS4Windows_3.9.9_x64").join("DS4Windows"),
+            &[("DS4Windows.exe", ""), ("DS4Windows.dll", ""), ("DS4Windows.runtimeconfig.json", RC_NET8)],
+        );
+        let env = b.env();
+
+        let why = launch_problem(&broken, &env).expect("broken copy must be flagged");
+        assert!(why.contains("runtimeconfig.json is missing"), "{why}");
+        assert_eq!(launch_problem(&good, &env), None);
+
+        let stale = r"C:\Users\avsou\Downloads\DS4Windows_3.9.9_x64\DS4Windows\DS4Windows.exe";
+        assert_eq!(resolve_path(Some(stale), &env).as_deref(), Some(good.to_string_lossy().as_ref()));
+        // Even a saved path pointing at the broken copy moves to the good one.
+        assert_eq!(
+            resolve_path(Some(broken.to_str().unwrap()), &env).as_deref(),
+            Some(good.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn missing_dotnet_runtime_is_reported() {
+        let b = Box5::new("nodotnet");
+        b.install_dotnet("Microsoft.NETCore.App", "8.0.20"); // no WindowsDesktop
+        let exe = b.put(
+            &b.pf.join("DS4Windows"),
+            &[("DS4Windows.exe", ""), ("DS4Windows.dll", ""), ("DS4Windows.runtimeconfig.json", RC_NET8)],
+        );
+        let why = launch_problem(&exe, &b.env()).expect("missing runtime must be flagged");
+        assert!(why.contains("Microsoft.WindowsDesktop.App 8.x"), "{why}");
+
+        // Wrong major version doesn't count either.
+        b.install_dotnet("Microsoft.WindowsDesktop.App", "6.0.36");
+        assert!(launch_problem(&exe, &b.env()).is_some());
+        b.install_dotnet("Microsoft.WindowsDesktop.App", "8.0.20");
+        assert_eq!(launch_problem(&exe, &b.env()), None);
+    }
+
+    #[test]
+    fn self_contained_copy_needs_no_runtime() {
+        let b = Box5::new("selfcontained");
+        let exe = b.put(&b.pf.join("DS4Windows"), &[("DS4Windows.exe", ""), ("DS4Windows.dll", ""), ("hostpolicy.dll", "")]);
+        assert_eq!(launch_problem(&exe, &b.env()), None);
+    }
+
+    #[test]
+    fn same_folder_in_this_account_beats_program_files() {
+        let b = Box5::new("remap");
+        let pf_copy = b.put(&b.pf.join("DS4Windows"), &[("DS4Windows.exe", "")]);
+        // Not a "ds4*" folder, so only the remap of the saved path finds it.
+        let mine = b.put(&b.home.join("Downloads").join("tools").join("pad"), &[("DS4Windows.exe", "")]);
+        let env = b.env();
+        let stale = r"C:\Users\someone-else\Downloads\tools\pad\DS4Windows.exe";
+        assert_eq!(resolve_path(Some(stale), &env).as_deref(), Some(mine.to_string_lossy().as_ref()));
+        // Without a saved path, Program Files is the first usual spot.
+        assert_eq!(resolve_path(None, &env).as_deref(), Some(pf_copy.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn when_nothing_can_start_the_first_existing_copy_is_returned() {
+        let b = Box5::new("nonestart");
+        let broken = b.put(&b.pf.join("DS4Windows"), &[("DS4Windows.exe", ""), ("DS4Windows.dll", "")]);
+        assert_eq!(resolve_path(None, &b.env()).as_deref(), Some(broken.to_string_lossy().as_ref()));
+        assert!(launch_problem(std::path::Path::new("/nope/DS4Windows.exe"), &b.env()).is_some());
     }
 }

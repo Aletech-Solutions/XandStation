@@ -104,14 +104,25 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
     if saved_ds4w.is_some() && ds4windows_path != saved_ds4w {
         static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let saved_problem = saved_ds4w
+                .as_deref()
+                .and_then(|p| ds4windows::launch_problem(std::path::Path::new(p), &ds4windows::system_env));
+            let using_problem = ds4windows_path
+                .as_deref()
+                .and_then(|p| ds4windows::launch_problem(std::path::Path::new(p), &ds4windows::system_env));
             diag::warn(
                 "layer",
                 match &ds4windows_path {
-                    Some(p) => format!("saved DS4Windows path doesn't exist; using {p}"),
-                    None => "saved DS4Windows path doesn't exist and DS4Windows wasn't found anywhere".to_string(),
+                    Some(p) => format!("saved DS4Windows path can't be used ({}); using {p}", saved_problem.as_deref().unwrap_or("no reason found")),
+                    None => format!("saved DS4Windows path can't be used ({}) and no working DS4Windows was found", saved_problem.as_deref().unwrap_or("no reason found")),
                 },
                 None,
-                serde_json::json!({ "saved": saved_ds4w, "using": ds4windows_path }),
+                serde_json::json!({
+                    "saved": saved_ds4w,
+                    "saved_problem": saved_problem,
+                    "using": ds4windows_path,
+                    "using_problem": using_problem,
+                }),
             );
         }
     }
@@ -465,11 +476,8 @@ pub async fn controller_launch_ds4windows(
     active: State<'_, ActiveProfile>,
 ) -> Result<(), String> {
     let pool = active.profile_pool().await;
-    let path = db::get_setting(&pool, SETTING_DS4W_PATH)
-        .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let path = path.trim().to_string();
+    // The resolved copy (saved path, or a working one found elsewhere).
+    let path = read_settings(&pool).await.ds4windows_path.unwrap_or_default();
     if path.is_empty() {
         return Err(
             "DS4Windows path is not configured. Set it in Settings → Controller Compatibility."
@@ -500,11 +508,8 @@ pub async fn controller_start_ds4windows(
     active: State<'_, ActiveProfile>,
 ) -> Result<(), String> {
     let pool = active.profile_pool().await;
-    let path = db::get_setting(&pool, SETTING_DS4W_PATH)
-        .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let path = path.trim().to_string();
+    // The resolved copy (saved path, or a working one found elsewhere).
+    let path = read_settings(&pool).await.ds4windows_path.unwrap_or_default();
     if path.is_empty() {
         return Err(
             "DS4Windows path is not configured. Set it in Settings → Controller Compatibility."
