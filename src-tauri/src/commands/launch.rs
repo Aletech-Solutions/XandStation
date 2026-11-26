@@ -232,7 +232,18 @@ pub async fn launch_game(
                 deadzone: ctrl_settings.stick_deadzone as f32 / 100.0,
             };
             match controller_proxy::start_proxy(&proxies_clone, &game_id, opts).await {
-                Ok(r) if r.ready => started_proxy = true,
+                Ok(r) if r.ready => {
+                    diag::info(
+                        "layer",
+                        match &r.source_name {
+                            Some(n) => format!("virtual pad ready, fed by '{n}'"),
+                            None => "virtual pad ready, no physical pad yet (it binds when one connects)".to_string(),
+                        },
+                        Some(&game_id),
+                        serde_json::Value::Null,
+                    );
+                    started_proxy = true
+                }
                 Ok(r) => input_notes.push(
                     r.error.unwrap_or_else(|| "The virtual controller couldn't start.".to_string()),
                 ),
