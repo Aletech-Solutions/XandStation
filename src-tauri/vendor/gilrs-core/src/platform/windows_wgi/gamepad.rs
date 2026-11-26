@@ -15,7 +15,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
-use std::{thread, u32};
+use std::thread;
 use uuid::Uuid;
 use windows::core::HSTRING;
 use windows::Devices::Power::BatteryReport;
