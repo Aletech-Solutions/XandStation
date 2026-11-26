@@ -294,12 +294,12 @@ mod path_tests {
         assert_eq!(resolve_path(Some(stale), &env), None);
 
         // Unzipped in Downloads → found.
-        let dl = home.join("Downloads/DS4Windows_3.9.9_x64/DS4Windows/DS4Windows.exe");
+        let dl = home.join("Downloads").join("DS4Windows_3.9.9_x64").join("DS4Windows").join("DS4Windows.exe");
         std::fs::write(&dl, b"").unwrap();
         assert_eq!(resolve_path(Some(stale), &env).as_deref(), Some(dl.to_string_lossy().as_ref()));
 
         // Installed in Program Files → preferred.
-        let inst = pf.join("DS4Windows/DS4Windows.exe");
+        let inst = pf.join("DS4Windows").join("DS4Windows.exe");
         std::fs::write(&inst, b"").unwrap();
         assert_eq!(resolve_path(Some(stale), &env).as_deref(), Some(inst.to_string_lossy().as_ref()));
 
