@@ -80,6 +80,9 @@ impl PadInfo {
 pub struct SetupOptions {
     pub controllers: bool,
     pub fullscreen: bool,
+    /// Lowest-input-lag display settings (PCSX2: "Optimal Frame Pacing",
+    /// i.e. no queued frames between the emulator and the screen).
+    pub low_latency: bool,
 }
 
 /// What happened, for the launch toast.
@@ -511,6 +514,17 @@ const PS_PAD_KEYBOARD: &[(&str, &str)] = &[
 ];
 
 /// "pad" (SDL), "xinput", "keyboard" or "other", from `[Pad1] Cross`.
+/// PCSX2 "Optimal Frame Pacing": `VsyncQueueSize = 0` in `[EmuCore/GS]`, so
+/// a frame is shown as soon as it's ready instead of waiting behind up to two
+/// queued frames (the default, 2, adds up to ~33 ms at 60 fps). Returns the
+/// new text and whether it changed.
+pub fn pcsx2_low_latency(ini: &str) -> (String, bool) {
+    if ini_get(ini, "EmuCore/GS", "VsyncQueueSize").as_deref() == Some("0") {
+        return (ini.to_string(), false);
+    }
+    (ini_set(ini, "EmuCore/GS", "VsyncQueueSize", "0"), true)
+}
+
 pub fn pcsx2_slot(ini: &str) -> &'static str {
     match ini_get(ini, "Pad1", "Cross") {
         Some(v) if v.starts_with("SDL-") => "pad",
@@ -1081,6 +1095,12 @@ pub fn prepare(
                     full_changed = true;
                 }
             }
+            let mut latency_changed = false;
+            if opts.low_latency && def_id == "pcsx2" {
+                let (o, c) = pcsx2_low_latency(&out);
+                out = o;
+                latency_changed = c;
+            }
             match write_if_changed(&path, &out, out != ini) {
                 Ok(_) => {
                     if pad_changed {
@@ -1088,6 +1108,9 @@ pub fn prepare(
                     }
                     if full_changed {
                         full(&mut rep);
+                    }
+                    if latency_changed {
+                        rep.done.push(format!("{name}: low input lag (optimal frame pacing)"));
                     }
                 }
                 Err(e) => fail(&mut rep, "its settings", &e),
@@ -1282,7 +1305,7 @@ mod tests {
     fn get(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
     }
-    const BOTH: SetupOptions = SetupOptions { controllers: true, fullscreen: true };
+    const BOTH: SetupOptions = SetupOptions { controllers: true, fullscreen: true, low_latency: false };
 
     // --- helpers -------------------------------------------------------------
 
@@ -1554,6 +1577,24 @@ mod tests {
     }
 
     #[test]
+    fn pcsx2_low_latency_sets_optimal_frame_pacing_once() {
+        let ini = "[EmuCore/GS]\r\nVsyncEnable = false\r\nVsyncQueueSize = 2\r\n[UI]\r\nStartFullscreen = true\r\n";
+        let (out, changed) = pcsx2_low_latency(ini);
+        assert!(changed);
+        assert_eq!(ini_get(&out, "EmuCore/GS", "VsyncQueueSize").as_deref(), Some("0"));
+        assert_eq!(ini_get(&out, "EmuCore/GS", "VsyncEnable").as_deref(), Some("false"));
+        assert_eq!(ini_get(&out, "UI", "StartFullscreen").as_deref(), Some("true"));
+        assert!(out.contains("\r\n"), "keeps CRLF");
+        let (again, changed2) = pcsx2_low_latency(&out);
+        assert!(!changed2);
+        assert_eq!(again, out);
+        // Missing key or section is added.
+        let (added, c3) = pcsx2_low_latency("[UI]\nStartFullscreen = true\n");
+        assert!(c3);
+        assert_eq!(ini_get(&added, "EmuCore/GS", "VsyncQueueSize").as_deref(), Some("0"));
+    }
+
+    #[test]
     fn prepare_pcsx2_from_documents_with_backup() {
         let tmp = TempDir::new();
         let ini = tmp.0.join("Documents/PCSX2/inis/PCSX2.ini");
@@ -1666,7 +1707,7 @@ mod tests {
         let tmp = TempDir::new();
         let ini = tmp.0.join("Documents/PCSX2/inis/PCSX2.ini");
         put(&ini, PCSX2_INI);
-        let off = SetupOptions { controllers: false, fullscreen: false };
+        let off = SetupOptions { controllers: false, fullscreen: false, low_latency: false };
         let rep = prepare("pcsx2", &tmp.0, &tmp.0.join("pcsx2-qt.exe"), &keyboard(), off, &fake_locs(&tmp.0), &tmp.0.join("snaps"));
         assert!(rep.done.is_empty());
         assert_eq!(get(&ini), PCSX2_INI);

@@ -476,6 +476,7 @@ export interface ControllerSettingsPatch {
   hide_physical?: boolean;
   emulator_controllers?: boolean;
   emulator_fullscreen?: boolean;
+  emulator_low_latency?: boolean;
   ask_on_play?: boolean;
 }
 
@@ -520,6 +521,8 @@ export interface ControllerSettings {
   emulator_controllers: boolean;
   /** Start every emulated game fullscreen. */
   emulator_fullscreen: boolean;
+  /** Switch supported emulators to their lowest-input-lag display settings. */
+  emulator_low_latency: boolean;
   /** Ask which controller to use every time Play is pressed. */
   ask_on_play: boolean;
 }

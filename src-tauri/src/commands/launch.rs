@@ -302,8 +302,9 @@ pub async fn launch_game(
         let opts = SetupOptions {
             controllers: ctrl_settings.emulator_controllers,
             fullscreen: ctrl_settings.emulator_fullscreen,
+            low_latency: ctrl_settings.emulator_low_latency,
         };
-        if emulator_setup::supports(&def_id) && (opts.controllers || opts.fullscreen) {
+        if emulator_setup::supports(&def_id) && (opts.controllers || opts.fullscreen || opts.low_latency) {
             let exe_name = Path::new(&exe)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())

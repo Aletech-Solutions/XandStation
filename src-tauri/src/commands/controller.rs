@@ -20,6 +20,7 @@ const SETTING_DEADZONE: &str = "controller.stick_deadzone";
 const SETTING_HIDE_PHYSICAL: &str = "controller.hide_physical";
 const SETTING_EMU_CONTROLLERS: &str = "emulators.auto_controllers";
 const SETTING_EMU_FULLSCREEN: &str = "emulators.fullscreen";
+const SETTING_EMU_LOW_LATENCY: &str = "emulators.low_latency";
 const SETTING_ASK_ON_PLAY: &str = "controller.ask_on_play";
 
 /// Default radial stick deadzone, percent.
@@ -46,6 +47,8 @@ pub struct ControllerSettings {
     pub emulator_controllers: bool,
     /// Start every emulated game fullscreen.
     pub emulator_fullscreen: bool,
+    /// Switch supported emulators to their lowest-input-lag display settings.
+    pub emulator_low_latency: bool,
     /// Ask which controller to use every time Play is pressed.
     pub ask_on_play: bool,
 }
@@ -59,6 +62,7 @@ pub struct ControllerSettingsPatch {
     pub hide_physical: Option<bool>,
     pub emulator_controllers: Option<bool>,
     pub emulator_fullscreen: Option<bool>,
+    pub emulator_low_latency: Option<bool>,
     pub ask_on_play: Option<bool>,
 }
 
@@ -146,6 +150,7 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
     let flag = |v: Option<String>| v.map(|v| v != "0").unwrap_or(true);
     let emulator_controllers = flag(setting(pool, SETTING_EMU_CONTROLLERS).await);
     let emulator_fullscreen = flag(setting(pool, SETTING_EMU_FULLSCREEN).await);
+    let emulator_low_latency = flag(setting(pool, SETTING_EMU_LOW_LATENCY).await);
     let ask_on_play = flag(setting(pool, SETTING_ASK_ON_PLAY).await);
     ControllerSettings {
         global_enabled: mode != "none",
@@ -157,6 +162,7 @@ pub(crate) async fn read_settings(pool: &SqlitePool) -> ControllerSettings {
         hide_physical,
         emulator_controllers,
         emulator_fullscreen,
+        emulator_low_latency,
         ask_on_play,
     }
 }
@@ -317,6 +323,9 @@ pub async fn controller_update_settings(
     }
     if let Some(v) = patch.emulator_fullscreen {
         set(SETTING_EMU_FULLSCREEN, if v { "1" } else { "0" }.to_string()).await?;
+    }
+    if let Some(v) = patch.emulator_low_latency {
+        set(SETTING_EMU_LOW_LATENCY, if v { "1" } else { "0" }.to_string()).await?;
     }
     Ok(read_settings(&pool).await)
 }

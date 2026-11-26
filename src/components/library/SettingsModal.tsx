@@ -91,6 +91,7 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
     hide_physical: false,
     emulator_controllers: true,
     emulator_fullscreen: true,
+    emulator_low_latency: true,
     ask_on_play: true,
   });
   const [devices, setDevices] = useState<PhysicalController[]>([]);
@@ -1068,6 +1069,21 @@ export function SettingsModal({ open: isOpen, onClose }: SettingsModalProps) {
                   <span className="block text-[10px] text-zinc-500 mt-0.5">
                     Turns on the emulator&apos;s own &quot;start fullscreen&quot; setting and adds its fullscreen flag, even for
                     windowed emulator profiles.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 accent-violet-500"
+                  checked={inputSettings.emulator_low_latency}
+                  onChange={(e) => patchInput({ emulator_low_latency: e.target.checked })}
+                />
+                <span>
+                  <span className="text-xs text-zinc-200">Low input lag in emulators</span>
+                  <span className="block text-[10px] text-zinc-500 mt-0.5">
+                    Shows each frame as soon as it&apos;s ready instead of queuing it (PCSX2 &quot;Optimal Frame Pacing&quot;).
+                    Cuts up to two frames of lag. Turn it off if a game stutters.
                   </span>
                 </span>
               </label>

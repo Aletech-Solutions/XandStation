@@ -747,7 +747,7 @@ mod win_impl {
             // Belt and braces: re-scan every ~1 s while unbound in case a
             // Connected event was missed.
             ticks = ticks.wrapping_add(1);
-            if bound.is_none() && ticks % 250 == 0 {
+            if bound.is_none() && ticks % 1000 == 0 {
                 bound = pick_pad(&gilrs, opts.source);
                 if let Some((id, n)) = &bound {
                     rebinds += 1;
@@ -756,7 +756,7 @@ mod win_impl {
             }
 
             // Push on change, and at least every ~100 ms as a keep-alive.
-            if state != last_pushed || ticks % 25 == 0 {
+            if state != last_pushed || ticks % 100 == 0 {
                 if let Err(e) = target.push(&state, opts.deadzone) {
                     diag::error("layer", format!("virtual pad update failed: {e:?}"), gid, serde_json::Value::Null);
                     push_error = Some(format!("{e:?}"));
@@ -766,7 +766,8 @@ mod win_impl {
                 last_pushed = state;
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(4));
+            // 1 ms: every millisecond here is input lag for the game.
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
 
         diag::info(

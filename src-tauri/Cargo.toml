@@ -1,6 +1,6 @@
 [package]
 name = "xandstation"
-version = "2.4.2"
+version = "2.4.3"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -52,3 +52,7 @@ windows = { version = "0.58", features = [
 # `unstable_ds4` enables the virtual DualShock 4 target (Xbox → DS4 layer).
 vigem-client = { version = "0.1", features = ["unstable_ds4"] }
 
+# Lower input lag: gilrs-core 0.5.15 with the Windows.Gaming.Input poll
+# interval cut from 8 ms to 1 ms (see vendor/gilrs-core, the only change).
+[patch.crates-io]
+gilrs-core = { path = "vendor/gilrs-core" }

@@ -244,7 +244,7 @@ pub mod win_impl {
                 break;
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(4));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
 
         // Release any keys that may still be held down.

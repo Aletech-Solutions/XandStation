@@ -68,6 +68,7 @@ export function EditGameModal({ open: isOpen, onClose, game }: EditGameModalProp
     hide_physical: false,
     emulator_controllers: true,
     emulator_fullscreen: true,
+    emulator_low_latency: true,
     ask_on_play: true,
   });
   const [showKeyMappingEditor, setShowKeyMappingEditor] = useState(false);
