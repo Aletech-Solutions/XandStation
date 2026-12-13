@@ -86,6 +86,12 @@ impl RunningProcesses {
         map.remove(game_id);
     }
 
+    /// Ids of every game currently registered as running.
+    pub async fn game_ids(&self) -> Vec<String> {
+        let map = self.inner.lock().await;
+        map.keys().cloned().collect()
+    }
+
     pub async fn info_of(&self, game_id: &str) -> Option<RunningProcessInfo> {
         let map = self.inner.lock().await;
         map.get(game_id).cloned()

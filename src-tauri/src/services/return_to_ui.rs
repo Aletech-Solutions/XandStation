@@ -5,6 +5,9 @@
 //! a `return-to-ui` Tauri event so the frontend can show a dialog
 //! (Close / Minimize / Cancel).
 //!
+//! **D-pad Down + Cross/A held for 1.5 s** closes every running game
+//! (PC games and emulators alike) straight from the pad, no dialog.
+//!
 //! Both listeners run on dedicated OS threads because:
 //! - `RegisterHotKey` requires a Win32 message pump (`GetMessageW` loop).
 //! - `gilrs` is `!Send`, so it must live on the thread that created it.
@@ -22,6 +25,70 @@ const COOLDOWN_MS: u128 = 1500;
 
 /// Cooldown for the quit-app combo to avoid accidental double-fires.
 const QUIT_COOLDOWN_MS: u128 = 2000;
+
+/// How long D-pad Down + Cross/A must be held before the game is closed.
+const CLOSE_GAME_HOLD_MS: u128 = 1500;
+
+/// Pure state machine for the hold-to-close combo, kept separate from the
+/// pad polling so it can be tested without a controller.
+#[derive(Default)]
+pub struct HoldCombo {
+    since: Option<std::time::Instant>,
+    fired: bool,
+}
+
+impl HoldCombo {
+    /// Feed one poll. Returns true exactly once per hold, when the combo
+    /// has been held for `hold_ms`. Releasing it re-arms the combo.
+    pub fn update(&mut self, held: bool, now: std::time::Instant, hold_ms: u128) -> bool {
+        if !held {
+            self.since = None;
+            self.fired = false;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        if !self.fired && now.duration_since(since).as_millis() >= hold_ms {
+            self.fired = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// D-pad Down + A (Xbox) / Cross (PlayStation) held on any XInput pad.
+/// XInput keeps reporting while the game has focus, which also covers the
+/// virtual pads made by DS4Windows and the controller proxy.
+#[cfg(windows)]
+fn xinput_close_combo_held() -> bool {
+    use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+    const DPAD_DOWN: u16 = 0x0002;
+    const BUTTON_A: u16 = 0x1000;
+    (0..4u32).any(|i| {
+        let mut st = XINPUT_STATE::default();
+        let ok = unsafe { XInputGetState(i, &mut st) == 0 };
+        let b = st.Gamepad.wButtons.0;
+        ok && b & DPAD_DOWN != 0 && b & BUTTON_A != 0
+    })
+}
+
+#[cfg(not(windows))]
+fn xinput_close_combo_held() -> bool {
+    false
+}
+
+/// Force-stop every game XandStation is tracking (PC exe or emulator).
+fn close_running_games(app: &AppHandle) {
+    use tauri::Manager;
+    let running = app.state::<super::launcher::RunningProcesses>().inner().clone();
+    tauri::async_runtime::spawn(async move {
+        for id in running.game_ids().await {
+            match super::launcher::force_stop_game(&running, &id).await {
+                Ok(()) => eprintln!("[xandstation] close-game combo: stopped {id}"),
+                Err(e) => eprintln!("[xandstation] close-game combo: failed to stop {id}: {e:#}"),
+            }
+        }
+    });
+}
 
 pub fn set_game_running(running: bool) {
     GAME_RUNNING.store(running, Ordering::SeqCst);
@@ -125,16 +192,35 @@ fn gamepad_listener(app: AppHandle) {
             return;
         }
     };
-    eprintln!("[xandstation] gamepad listener started (Select+Start → return, Start+Circle → quit)");
+    eprintln!("[xandstation] gamepad listener started (Select+Start → return, Start+Circle → quit, hold Down+Cross → close game)");
 
     let epoch = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(10))
         .unwrap_or_else(std::time::Instant::now);
     let mut last_return_fire = epoch;
     let mut last_quit_fire = epoch;
+    let mut close_combo = HoldCombo::default();
 
     loop {
         while gilrs.next_event().is_some() {}
+
+        // Hold D-pad Down + Cross/A → close the running game (only while
+        // one is running). Checked on every pad gilrs sees plus XInput.
+        let close_held = GAME_RUNNING.load(Ordering::SeqCst)
+            && (gilrs.gamepads().any(|(_id, pad)| {
+                pad.is_pressed(Button::DPadDown) && pad.is_pressed(Button::South)
+            }) || xinput_close_combo_held());
+        if close_combo.update(close_held, std::time::Instant::now(), CLOSE_GAME_HOLD_MS) {
+            eprintln!("[xandstation] close-game: D-pad Down + Cross held, closing the game");
+            super::diag::log(
+                "launch",
+                super::diag::Level::Info,
+                "Closed the game with D-pad Down + Cross",
+                None,
+                serde_json::json!({ "combo": "dpad_down+south", "hold_ms": CLOSE_GAME_HOLD_MS as u64 }),
+            );
+            close_running_games(&app);
+        }
 
         for (_id, pad) in gilrs.gamepads() {
             let select = pad.is_pressed(Button::Select);
@@ -165,5 +251,35 @@ fn gamepad_listener(app: AppHandle) {
         }
 
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HoldCombo;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fires_once_after_hold_and_rearms_on_release() {
+        let t0 = Instant::now();
+        let mut c = HoldCombo::default();
+        assert!(!c.update(true, t0, 1500));
+        assert!(!c.update(true, t0 + Duration::from_millis(1499), 1500));
+        assert!(c.update(true, t0 + Duration::from_millis(1500), 1500));
+        assert!(!c.update(true, t0 + Duration::from_millis(4000), 1500), "only once per hold");
+        assert!(!c.update(false, t0 + Duration::from_millis(4100), 1500));
+        assert!(!c.update(true, t0 + Duration::from_millis(4200), 1500));
+        assert!(c.update(true, t0 + Duration::from_millis(5700), 1500));
+    }
+
+    #[test]
+    fn short_tap_never_fires() {
+        let t0 = Instant::now();
+        let mut c = HoldCombo::default();
+        for ms in (0..1400).step_by(50) {
+            assert!(!c.update(true, t0 + Duration::from_millis(ms), 1500));
+        }
+        assert!(!c.update(false, t0 + Duration::from_millis(1450), 1500));
+        assert!(!c.update(true, t0 + Duration::from_millis(1500), 1500));
     }
 }
