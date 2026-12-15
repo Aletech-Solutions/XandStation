@@ -13,7 +13,7 @@ A desktop gaming library and launcher built with **Tauri 2 + React + Rust**, ins
 - **Controller Diagnostics** – Live event log, pad watcher, session stats; HidHide integration for clean input
 - **Pre/Post Scripts** – Configure scripts that run before launch and after exit (e.g. overlays, save sync)
 - **Metadata Search** – Pull game descriptions, genres, cover art from RAWG.io
-- **Marketplace / Cold Storage** – Archive games to remote storage and restore on demand via [XandVault](https://github.com/Aletech-Solutions/XandVault)
+- **Marketplace / Cold Storage** – Browse and restore archived games across machines on your network via [XandVault](https://github.com/Aletech-Solutions/XandVault); transfers game folders between peers with checksum-verified, resumable copies
 - **Local SQLite** – All data stored locally; no account or cloud required
 - **Profiles** – Multiple user profiles with separate libraries and settings
 
@@ -35,7 +35,7 @@ Press △ / T to open the top menu: profile settings, search, marketplace, and m
 
 ![Top menu](docs/screenshots/05-top-menu.png)
 
-The Marketplace browses your archived games across paired peers and restores them on demand.
+The Marketplace browses your archived games across paired peers on the local network and restores them on demand. Game files are transferred between machines by [XandVault](https://github.com/Aletech-Solutions/XandVault) — checksum-verified, resumable copies that keep only the games you're playing on fast storage while parking the rest on a remote tier.
 
 ![Marketplace](docs/screenshots/06-marketplace.png)
 
