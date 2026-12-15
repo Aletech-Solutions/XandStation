@@ -1,17 +1,49 @@
-# Xandstation
+# XandStation
 
-A desktop gaming library and launcher built with **Tauri 2 + React + Rust**, inspired by Playnite.
+A desktop gaming library and launcher built with **Tauri 2 + React + Rust**, inspired by Playnite. Runs natively on Windows and Linux — full-screen Big Picture mode for couch gaming with a gamepad, or a traditional desktop library UI with mouse and keyboard.
+
+![Big Picture library](docs/screenshots/01-big-picture-library.png)
 
 ## Features
 
 - **Game Library** – Add any game or application with cover art, metadata, and play-time tracking
+- **Big Picture Mode** – Full-screen controller-first interface designed for DS4 / DualSense / Xbox controllers
 - **Executable Launcher** – Launch games with custom arguments, working directory, and environment
+- **Emulator Support** – PS2, PS3, Xbox 360, Wii U, Switch and more via PCSX2, RPCS3, Xenia, Cemu, Ryujinx
+- **Controller Diagnostics** – Live event log, pad watcher, session stats; HidHide integration for clean input
 - **Pre/Post Scripts** – Configure scripts that run before launch and after exit (e.g. overlays, save sync)
-- **Big Picture Mode** – Full-screen controller-first interface designed for DS4 / standard gamepads
-- **DS4 / Controller Navigation** – Navigate library with left stick or D-pad; ✕ to launch, ○ to go back
-- **Keyboard Fallback** – Arrow keys, Enter, Escape work everywhere for desktop use
 - **Metadata Search** – Pull game descriptions, genres, cover art from RAWG.io
+- **Marketplace / Cold Storage** – Archive games to remote storage and restore on demand via [XandVault](https://github.com/Aletech-Solutions/XandVault)
 - **Local SQLite** – All data stored locally; no account or cloud required
+- **Profiles** – Multiple user profiles with separate libraries and settings
+
+## Screenshots
+
+### Game Details
+
+Each game shows cover art, screenshots, play time, publisher, and a one-click Play button with controller/keyboard input selection.
+
+![Game detail — Batman: Arkham Knight](docs/screenshots/02-game-detail-batman.png)
+
+![Game detail — Crash Bandicoot](docs/screenshots/03-game-detail-crash.png)
+
+![Game detail — Cyberpunk 2077](docs/screenshots/04-game-detail-cyberpunk.png)
+
+### Top Menu & Marketplace
+
+Press △ / T to open the top menu: profile settings, search, marketplace, and mode switching.
+
+![Top menu](docs/screenshots/05-top-menu.png)
+
+The Marketplace browses your archived games across paired peers and restores them on demand.
+
+![Marketplace](docs/screenshots/06-marketplace.png)
+
+### Profile Chooser
+
+Multiple profiles let different users keep separate libraries on the same machine.
+
+![Profile chooser](docs/screenshots/07-profile-chooser.png)
 
 ## Prerequisites
 
@@ -113,6 +145,8 @@ When a controller is plugged in the on-screen prompts adapt automatically
 (PS-style ✕○◻△ vs. Xbox A/B/X/Y) and a small green controller icon appears
 in the top bar to confirm input is being received.
 
+**Emergency exit:** hold D-pad Down + Cross/A (or X on Xbox pads) for 1.5 s to force-close the running game — useful when an emulator hangs.
+
 ## Emulators
 
 XandStation supports emulated games for platforms like PS2, PS3, Xbox, GameCube, N64, and more. The emulator layer uses a three-tier model (inspired by Playnite):
@@ -201,6 +235,10 @@ For higher rate limits add a free API key to `.env`:
 RAWG_API_KEY=your_key_here
 ```
 
-## Version
+## Related Projects
 
-`0.1.0` — initial MVP release
+- **[XandVault](https://github.com/Aletech-Solutions/XandVault)** — Distributed game storage/archive service. Moves large game folders between machines with checksum-verified, resumable transfers. Integrates with XandStation for archive/restore from the library UI.
+
+## License
+
+Private — all rights reserved.
