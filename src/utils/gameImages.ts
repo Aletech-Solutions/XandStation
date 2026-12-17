@@ -25,6 +25,16 @@ export function gameThumbnailUrl(game: Game): string | undefined {
 }
 
 /**
+ * True when the game has at least one image (cover, hero or screenshot) the
+ * UI can display. The library hides games without one, so entries whose
+ * artwork hasn't been fetched yet stay out of the grid until they have it
+ * (run the bulk metadata fetch to give them images).
+ */
+export function hasDisplayableImage(game: Game): boolean {
+  return gameThumbnailUrl(game) !== undefined;
+}
+
+/**
  * Resolve the image to use as the wide cinematic background
  * (Big Picture hero, details overlay backdrop).
  *

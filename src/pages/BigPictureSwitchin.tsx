@@ -51,6 +51,7 @@ import { ProfileModal } from '../components/library/ProfileModal';
 import { BigPictureMarketplace } from '../components/bigpicture/BigPictureMarketplace';
 import { GameStorageSection } from '../components/library/GameStorageSection';
 import { PlayWithBar } from '../components/controller/InputDevice';
+import { hasDisplayableImage } from '../utils/gameImages';
 
 const SWITCH_CYAN = '#0ab9e6';
 
@@ -143,6 +144,8 @@ export function BigPictureSwitchin() {
     let list = showArchivedOnly
       ? games.filter((g) => g.storage_status === 'archived')
       : games.filter((g) => g.storage_status !== 'archived');
+    // Hide games that have no displayable image.
+    list = list.filter(hasDisplayableImage);
     if (showFavoritesOnly) list = list.filter((g) => g.is_favorite);
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();

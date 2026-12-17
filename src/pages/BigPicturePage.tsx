@@ -49,6 +49,7 @@ import { BigPictureMarketplace } from '../components/bigpicture/BigPictureMarket
 import { GameStorageSection } from '../components/library/GameStorageSection';
 import { quitApp } from '../lib/quitApp';
 import { PlayWithBar } from '../components/controller/InputDevice';
+import { hasDisplayableImage } from '../utils/gameImages';
 
 // ---------- Categories ----------
 
@@ -201,7 +202,9 @@ export function BigPicturePage() {
       activeCategory.id === 'archived'
         ? games
         : games.filter((g) => g.storage_status !== 'archived');
-    let list = base.filter(activeCategory.filter);
+    // Hide games that have no displayable image.
+    const withImage = base.filter(hasDisplayableImage);
+    let list = withImage.filter(activeCategory.filter);
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       list = list.filter(

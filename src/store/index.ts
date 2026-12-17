@@ -15,6 +15,7 @@ import type {
 } from '../types';
 import { api } from '../api';
 import { useInputStore } from './input';
+import { hasDisplayableImage } from '../utils/gameImages';
 
 interface GameExitedPayload {
   game_id: string;
@@ -310,7 +311,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
   filteredGames: () => {
     const { games, searchQuery, sortField, sortAsc } = get();
-    let filtered = games;
+    // Games with no displayable image are hidden from the library UI.
+    let filtered = games.filter(hasDisplayableImage);
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       filtered = filtered.filter(
