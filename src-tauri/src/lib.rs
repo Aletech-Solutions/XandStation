@@ -12,6 +12,12 @@ use services::active_profile::ActiveProfile;
 pub fn run() {
     let _ = dotenvy::dotenv();
 
+    // `xandstation.exe --home-api`: only the TV hub's read-only API, no window (logon task).
+    if std::env::args().skip(1).any(|a| a == "--home-api") {
+        services::home_api::run_headless();
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -22,6 +28,9 @@ pub fn run() {
                 .expect("Failed to resolve app data directory");
 
             std::fs::create_dir_all(&app_dir)?;
+
+            // Read-only API for the TV hub (newest games). Steps aside if the headless copy has the port.
+            tauri::async_runtime::spawn(services::home_api::serve_in_app(app_dir.clone()));
 
             let image_cache_dir = app_dir.join("image_cache");
             std::fs::create_dir_all(&image_cache_dir)?;

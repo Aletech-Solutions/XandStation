@@ -235,6 +235,23 @@ For higher rate limits add a free API key to `.env`:
 RAWG_API_KEY=your_key_here
 ```
 
+## Home API (TV hub)
+
+XandStation serves a small read-only HTTP API on the LAN so the living-room TV's home screen
+(Xand Hub) can show the newest games. Port 8789 (`XANDSTATION_HOME_API_PORT`, `0` turns it off).
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/home/health` | `{"ok":true,"app":"XandStation","version":"…"}` |
+| `GET /api/home/latest?limit=20&profile=Royal` | newest games first, across every engine profile, or only one (id, name or subtitle); each game has `title`, `profile`, `platform`, `release_year`, `genres`, `added_at`, `cover_url`, `hero_url` |
+| `GET /api/home/art/<profile id>/<game id>/cover` (or `hero`) | the game's image (falls back to the other kind) |
+
+- **Read-only:** every request opens the profile databases read-only, and only games with an image that exists are listed. Art is served only for paths the library stores for that game, and only image files. CORS is open (`*`) for the TV app.
+- **Where it runs:** inside XandStation while it's open, and headless with `xandstation.exe --home-api` (no window). The headless mode is meant for a logon scheduled task, so the TV sees the list while the launcher is closed.
+- **Port sharing:** whichever starts first holds the port. The headless copy retries every 30 s and logs to `%APPDATA%\com.keyce.xandstation\logs\home-api.log`.
+- **Windows firewall:** it needs an inbound allow rule for `xandstation.exe` on TCP 8789 (private network). Otherwise the first launch shows Windows' firewall prompt.
+- **Installing an update:** stop the headless task first, since it holds the exe, the same as for the XandVault node.
+
 ## Related Projects
 
 - **[XandVault](https://github.com/Aletech-Solutions/XandVault)** — Distributed game storage/archive service. Moves large game folders between machines with checksum-verified, resumable transfers. Integrates with XandStation for archive/restore from the library UI.

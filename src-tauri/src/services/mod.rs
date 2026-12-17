@@ -7,6 +7,7 @@ pub mod emulator_definitions;
 pub mod emulator_setup;
 pub mod foreground;
 pub mod hidhide;
+pub mod home_api;
 pub mod game_metadata;
 pub mod html_sanitize;
 pub mod image_cache;
