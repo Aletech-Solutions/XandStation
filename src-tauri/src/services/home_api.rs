@@ -35,6 +35,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const DEFAULT_PORT: u16 = 8789;
+/// Rows read per profile before duplicates are merged, so `limit` still fills afterwards.
+const FETCH_PER_PROFILE: usize = 400;
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 60;
 const IDENTIFIER: &str = "com.keyce.xandstation";
@@ -293,6 +295,65 @@ pub fn added_key(s: &str) -> i64 {
     0
 }
 
+/// Key that makes "Grand Theft Auto VI (VODKA)" and "Grand Theft Auto VI (CNF)" the same game:
+/// lowercase, trailing "(...)" / "[...]" tags dropped, trademark signs dropped, ":" and "-" read as
+/// spaces, runs of spaces collapsed. Different numbers ("Halo 3" / "Halo 4") stay different.
+pub fn title_key(title: &str) -> String {
+    let mut t = title.trim().to_string();
+    loop {
+        let trimmed = t.trim_end();
+        let close = match trimmed.chars().last() {
+            Some(')') => '(',
+            Some(']') => '[',
+            _ => break,
+        };
+        match trimmed.rfind(close) {
+            // never strip the whole title
+            Some(i) if i > 0 && !trimmed[..i].trim().is_empty() => t = trimmed[..i].to_string(),
+            _ => break,
+        }
+    }
+    let cleaned: String = t
+        .chars()
+        .filter(|c| !matches!(c, '\u{2122}' | '\u{AE}' | '\u{A9}'))
+        .map(|c| if matches!(c, ':' | '-' | '\u{2013}' | '\u{2014}') { ' ' } else { c })
+        .collect();
+    cleaned.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One entry per game. The Royal profile wins (lowest profile rank), then the newest `created_at`,
+/// then the newest `updated_at`. Nothing is deleted: this only decides what the hub lists.
+pub fn dedupe(games: Vec<GameOut>) -> Vec<GameOut> {
+    let mut groups: Vec<(String, Vec<GameOut>)> = Vec::new();
+    for g in games {
+        let key = title_key(&g.title);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push(g),
+            None => groups.push((key, vec![g])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(_, mut v)| {
+            v.sort_by(|a, b| {
+                a.rank
+                    .cmp(&b.rank)
+                    .then_with(|| b.added_ms.cmp(&a.added_ms))
+                    .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut it = v.into_iter();
+            let mut win = it.next()?;
+            for o in it {
+                if o.profile != win.profile && !win.also_in.contains(&o.profile) {
+                    win.also_in.push(o.profile);
+                }
+            }
+            Some(win)
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- data
 
 #[derive(Debug, Clone, Serialize)]
@@ -328,8 +389,15 @@ pub struct GameOut {
     pub storage_status: Option<String>,
     pub cover_url: Option<String>,
     pub hero_url: Option<String>,
+    /// Other profiles that also have this game (the winner of a duplicate group only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<String>,
     #[serde(skip)]
     pub added_ms: i64,
+    #[serde(skip)]
+    pub updated_ms: i64,
+    #[serde(skip)]
+    pub rank: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -398,17 +466,24 @@ impl HomeApi {
     pub async fn latest(&self, limit: usize, profile: Option<&str>) -> Result<LatestOut> {
         let profiles = self.profiles().await?;
         let mut games = Vec::new();
-        for p in profiles.iter().filter(|p| profile.map_or(true, |w| p.matches(w))) {
+        // Royal first: the subtitle says it, else the lowest sort_order (profiles come sorted).
+        let royal = profiles.iter().position(|p| p.subtitle.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("royal"))).unwrap_or(0);
+        let rank_of = |i: usize| if i == royal { 0 } else { i + 1 };
+        for (i, p) in profiles.iter().enumerate().filter(|(_, p)| profile.map_or(true, |w| p.matches(w))) {
             let db = self.app_dir.join(&p.db_filename);
             if !db.exists() {
                 continue;
             }
-            match self.profile_latest(p, &db, limit).await {
-                Ok(mut list) => games.append(&mut list),
+            match self.profile_latest(p, &db, FETCH_PER_PROFILE.max(limit)).await {
+                Ok(mut list) => {
+                    list.iter_mut().for_each(|g| g.rank = rank_of(i));
+                    games.append(&mut list)
+                }
                 // One unreadable profile must not hide the others.
                 Err(e) => eprintln!("[xandstation] home-api: {}: {e:#}", p.db_filename),
             }
         }
+        let mut games = dedupe(games);
         games.sort_by(|a, b| b.added_ms.cmp(&a.added_ms).then_with(|| a.title.cmp(&b.title)));
         games.truncate(limit);
         Ok(LatestOut { app: "XandStation", version: VERSION, generated_at: Utc::now().to_rfc3339(), profiles, games })
@@ -421,7 +496,7 @@ impl HomeApi {
              WHERE TRIM(COALESCE(cover_image_path, '')) <> '' OR TRIM(COALESCE(hero_image_path, '')) <> '' \
              ORDER BY created_at DESC LIMIT ?",
         )
-        .bind((limit * 2 + 10) as i64) // room for rows whose image file is gone
+        .bind((limit * 2 + 10) as i64) // room for rows whose image file is gone and for duplicates
         .fetch_all(&mut conn)
         .await
         .context("list games")?;
@@ -456,6 +531,9 @@ impl HomeApi {
             release_year: r.try_get::<Option<i64>, _>("release_year").ok().flatten(),
             genres: opt("genres").and_then(|g| serde_json::from_str(&g).ok()).unwrap_or_default(),
             added_ms: added_key(&added_at),
+            updated_ms: added_key(&opt("updated_at").unwrap_or_default()),
+            rank: 0,
+            also_in: Vec::new(),
             added_at,
             storage_status: opt("storage_status"),
             cover_url: art("cover_image_path", "cover"),
@@ -684,6 +762,43 @@ mod tests {
     }
 
     #[test]
+    fn title_keys() {
+        assert_eq!(title_key("Grand Theft Auto VI (VODKA)"), title_key("Grand Theft Auto VI (CNF)"));
+        assert_eq!(title_key("Grand Theft Auto VI (VODKA)"), title_key("Grand Theft Auto VI"));
+        assert_eq!(title_key("Halo [USA] (v1.2)"), "halo");
+        assert_eq!(title_key("Marvel\u{2019}s  Spider-Man\u{2122}"), title_key("marvel\u{2019}s spider man"));
+        assert_eq!(title_key("God of War: Ragnarok"), title_key("God of War - Ragnarok"));
+        assert_ne!(title_key("Halo 3"), title_key("Halo 4"));
+        assert_ne!(title_key("God of War"), title_key("God of War II"));
+        assert_eq!(title_key("(Untitled)"), "(untitled)");
+    }
+
+    fn g(id: &str, title: &str, profile: &str, rank: usize, added: &str) -> GameOut {
+        GameOut {
+            id: id.into(), title: title.into(), profile_id: profile.into(), profile: profile.into(), platform: "PC".into(),
+            release_year: None, genres: vec![], added_at: added.into(), storage_status: None, cover_url: None, hero_url: None,
+            also_in: vec![], added_ms: added_key(added), updated_ms: added_key(added), rank,
+        }
+    }
+
+    #[test]
+    fn dedupe_prefers_royal_then_newest() {
+        let out = dedupe(vec![
+            g("a", "Grand Theft Auto VI", "Royal", 0, "2026-12-01"),
+            g("b", "Grand Theft Auto VI (VODKA)", "Royal", 0, "2026-12-13"),
+            g("c", "Grand Theft Auto VI (CNF)", "Classic", 1, "2026-12-14"),
+            g("d", "Halo 3", "Classic", 1, "2026-01-01"),
+            g("e", "Halo 4", "Classic", 1, "2026-01-02"),
+            g("f", "Only Classic (USA)", "Classic", 1, "2026-02-01"),
+        ]);
+        let mut ids: Vec<&str> = out.iter().map(|x| x.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["b", "d", "e", "f"]);
+        let win = out.iter().find(|x| x.id == "b").unwrap();
+        assert_eq!(win.also_in, ["Classic"]);
+    }
+
+    #[test]
     fn db_names() {
         assert!(safe_db_name("xandstation-1779220519.db"));
         assert!(!safe_db_name("../x.db"));
@@ -739,6 +854,31 @@ mod tests {
         assert_eq!(all.games[1].hero_url, None);
         assert_eq!(all.games[0].hero_url, None, "hero file missing on disk");
         assert!(all.games[1].storage_status.is_none(), "0001 schema has no storage_status column");
+
+        // the same game in both profiles: only the Royal one (newest of its entries) is listed
+        for db in ["royal.db", "classic.db"] {
+            let mut c = SqliteConnection::connect_with(&rw(db)).await.unwrap();
+            let rows: &[(&str, &str, &str)] = if db == "royal.db" {
+                &[("v1", "Grand Theft Auto VI", "2026-12-01T10:00:00+00:00"), ("v2", "Grand Theft Auto VI (VODKA)", "2026-12-13T10:00:00+00:00")]
+            } else {
+                &[("v3", "Grand Theft Auto VI (CNF)", "2026-12-20 09:00:00")]
+            };
+            for (id, title, at) in rows {
+                sqlx::query("INSERT INTO games (id, title, cover_image_path, executable_path, platform, genres, created_at, updated_at) VALUES (?, ?, 'https://img/x.jpg', 'x.exe', 'PC', '[]', ?, ?)")
+                    .bind(id).bind(title).bind(at).bind(at).execute(&mut c).await.unwrap();
+            }
+            c.close().await.unwrap();
+        }
+        let dd = api.latest(10, None).await.unwrap();
+        let gta: Vec<&GameOut> = dd.games.iter().filter(|g| g.title.starts_with("Grand Theft")).collect();
+        assert_eq!(gta.len(), 1);
+        assert_eq!((gta[0].id.as_str(), gta[0].profile.as_str()), ("v2", "Royal"));
+        assert_eq!(gta[0].also_in, ["Classic"]);
+        for id in ["v1", "v2", "v3"] {
+            let mut c = SqliteConnection::connect_with(&rw(if id == "v3" { "classic.db" } else { "royal.db" })).await.unwrap();
+            sqlx::query("DELETE FROM games WHERE id = ?").bind(id).execute(&mut c).await.unwrap();
+            c.close().await.unwrap();
+        }
 
         let royal = api.latest(10, Some("royal")).await.unwrap();
         assert_eq!(royal.games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["g1"]);
